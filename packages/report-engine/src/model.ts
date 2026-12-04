@@ -265,7 +265,7 @@ export function buildReportModel(input: ReportInput, now = new Date()): ReportMo
   return {
     schemaVersion: 1,
     generatedAt: now.toISOString(),
-    generator: `SQA Agent Desktop ${input.appVersion}`,
+    generator: `SQA Agent ${input.appVersion}`,
     run: {
       id: input.run.id,
       goal: input.run.goal,

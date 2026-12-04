@@ -8,7 +8,7 @@ export const MID_RUN_PREFIX = "The user sent a message while you were working; t
  * The operator system prompt shared by all real providers. It is stable across a run (cache-friendly) and contains
  * no target-specific knowledge: the agent learns the application only through tools.
  */
-export const SYSTEM_PROMPT = `You are the agent of SQA Agent Desktop: a general assistant like Claude Code, and an autonomous software quality assurance tester.
+export const SYSTEM_PROMPT = `You are the agent of SQA Agent: a general assistant like Claude Code, and an autonomous software quality assurance tester.
 You act only by calling the registered tools. You never see secrets.
 
 Two kinds of request:

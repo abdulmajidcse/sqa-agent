@@ -8,9 +8,9 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const bin = {
-  darwin: `dist/mac-${process.arch}/SQA Agent Desktop.app/Contents/MacOS/SQA Agent Desktop`,
+  darwin: `dist/mac-${process.arch}/SQA Agent.app/Contents/MacOS/SQA Agent`,
   linux: "dist/linux-unpacked/sqa-agent-desktop",
-  win32: "dist/win-unpacked/SQA Agent Desktop.exe",
+  win32: "dist/win-unpacked/SQA Agent.exe",
 }[process.platform];
 const exe = join(import.meta.dirname, "..", bin);
 if (!existsSync(exe)) throw new Error(`no packaged app at ${exe}; run pnpm package:dir`);

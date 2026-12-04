@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-SQA Agent Desktop: an Electron desktop app in which an AI agent explores a target web app, plans and runs tests in an
+SQA Agent: an Electron desktop app in which an AI agent explores a target web app, plans and runs tests in an
 embedded browser, and produces evidence-backed reports. The model decides what to do; the app is the controlled runtime
 that validates, permits, executes and records every action. The model only calls registered tools with Zod-validated
 arguments: no arbitrary page JavaScript or SQL. It also works as a general assistant (coding, questions, web search),

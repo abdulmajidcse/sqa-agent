@@ -1,6 +1,6 @@
 {
   "name": "@sqa/desktop",
-  "productName": "SQA Agent Desktop",
+  "productName": "SQA Agent",
   "version": "0.1.0",
   "private": true,
   "type": "module",

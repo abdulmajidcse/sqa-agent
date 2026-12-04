@@ -1,7 +1,7 @@
-# Packaging for SQA Agent Desktop. `pnpm package` builds an unsigned app for the current OS.
+# Packaging for SQA Agent. `pnpm package` builds an unsigned app for the current OS.
 # Signing and notarisation need certificates that are not in this repo; see docs/ROADMAP.md.
 appId: dev.sqa.agent-desktop
-productName: SQA Agent Desktop
+productName: SQA Agent
 directories:
   output: dist
   buildResources: build
@@ -29,7 +29,7 @@ electronFuses:
 mac:
   # Dictation records from the microphone; macOS asks the user once and shows this reason.
   extendInfo:
-    NSMicrophoneUsageDescription: SQA Agent Desktop uses the microphone only while you dictate a message.
+    NSMicrophoneUsageDescription: SQA Agent uses the microphone only while you dictate a message.
   category: public.app-category.developer-tools
   target: [dmg, zip]
   # Needed for notarisation; enable together with a real signing identity.

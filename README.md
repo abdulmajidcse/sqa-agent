@@ -1,4 +1,4 @@
-# SQA Agent Desktop
+# SQA Agent
 
 A desktop app in which an AI agent explores a web application in an embedded browser, plans and runs tests, asks before risky actions, hands control to you for things like one-time codes, and writes evidence-backed HTML/JSON/JUnit reports (downloadable as PDF, Word or Markdown). Passed cases can be exported as a Playwright regression test.
 

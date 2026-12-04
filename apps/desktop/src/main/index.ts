@@ -17,7 +17,7 @@ async function createWindow() {
     height: 900,
     minWidth: 1100,
     minHeight: 700,
-    title: "SQA Agent Desktop",
+    title: "SQA Agent",
     // macOS takes the icon from the app bundle; elsewhere the window needs it.
     ...(process.platform !== "darwin" ? { icon: windowIcon() } : {}),
     backgroundColor: nativeTheme.shouldUseDarkColors ? "#0f1014" : "#f6f7f9",
