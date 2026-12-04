@@ -1,0 +1,15 @@
+{
+  "name": "@sqa/report-engine",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@sqa/shared": "workspace:*",
+    "@sqa/storage": "workspace:*",
+    "@sqa/test-domain": "workspace:*",
+    "docx": "9.16.0"
+  }
+}
