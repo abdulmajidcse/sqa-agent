@@ -1,0 +1,27 @@
+{
+  "version": "7",
+  "dialect": "sqlite",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "6",
+      "when": 1796269388046,
+      "tag": "0000_rainy_gunslinger",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1796283149571,
+      "tag": "0001_complex_lady_deathstrike",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1796308089391,
+      "tag": "0002_tricky_moira_mactaggert",
+      "breakpoints": true
+    }
+  ]
+}
