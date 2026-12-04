@@ -1,0 +1,15 @@
+{
+  "name": "@sqa/knowledge-service",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@sqa/agent-core": "workspace:*",
+    "@sqa/file-analysis": "workspace:*",
+    "@sqa/shared": "workspace:*",
+    "@sqa/storage": "workspace:*"
+  }
+}
