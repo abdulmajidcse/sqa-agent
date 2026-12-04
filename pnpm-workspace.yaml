@@ -1,0 +1,11 @@
+packages:
+  - "apps/*"
+  - "packages/*"
+
+saveExact: true
+minimumReleaseAge: 4320
+
+allowBuilds:
+  electron: true
+  esbuild: true
+  electron-winstaller: false

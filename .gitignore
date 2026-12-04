@@ -1,0 +1,12 @@
+.sqa-data
+*.log
+dist
+node_modules
+out
+playwright-report
+test-results
+.DS_Store
+.env
+.env.*
+.claude/settings.local.json
+*.tsbuildinfo

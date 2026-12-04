@@ -1,0 +1,31 @@
+{
+  "name": "sqa-agent-desktop-monorepo",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.18.0",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "pnpm --filter @sqa/desktop dev",
+    "build": "pnpm --filter @sqa/desktop build",
+    "demo": "pnpm --filter @sqa/demo-target start",
+    "format": "biome format --write .",
+    "lint": "biome check .",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run --project unit",
+    "test:integration": "vitest run --project integration",
+    "test:e2e": "pnpm build && playwright test -c apps/desktop/playwright.config.ts",
+    "verify": "pnpm lint && pnpm typecheck && pnpm test && pnpm test:integration && pnpm test:e2e",
+    "db:generate": "drizzle-kit generate --config packages/storage/drizzle.config.ts && node packages/storage/scripts/bundle-migrations.mjs"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.9",
+    "@playwright/test": "1.65.0",
+    "@types/node": "26.6.11",
+    "drizzle-kit": "0.31.11",
+    "playwright-core": "1.65.0",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  }
+}
