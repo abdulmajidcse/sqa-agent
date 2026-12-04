@@ -1,0 +1,45 @@
+# Packaging for SQA Agent Desktop. `pnpm package` builds an unsigned app for the current OS.
+# Signing and notarisation need certificates that are not in this repo; see docs/ROADMAP.md.
+appId: dev.sqa.agent-desktop
+productName: SQA Agent Desktop
+directories:
+  output: dist
+  buildResources: build
+# Main and preload bundle all of their dependencies (electron.vite.config.ts), so only the build output ships.
+files:
+  - out/**
+  - package.json
+  - "!**/*.map"
+  - "!node_modules/**"
+npmRebuild: false
+nodeGypRebuild: false
+asar: true
+# build/icon.png is the source for the .icns/.ico; the window also uses it on Linux and Windows.
+icon: build/icon.png
+extraResources:
+  - from: build/icon.png
+    to: icon.png
+electronFuses:
+  runAsNode: false
+  enableCookieEncryption: true
+  enableNodeOptionsEnvironmentVariable: false
+  enableNodeCliInspectArguments: false
+  enableEmbeddedAsarIntegrityValidation: true
+  onlyLoadAppFromAsar: true
+mac:
+  category: public.app-category.developer-tools
+  target: [dmg, zip]
+  # Needed for notarisation; enable together with a real signing identity.
+  hardenedRuntime: false
+  notarize: false
+  # Ad-hoc signature: flipping fuses invalidates Electron's own, and Apple Silicon kills unsigned code. Set
+  # CSC_LINK/CSC_NAME (and remove this) to sign with a Developer ID certificate.
+  identity: "-"
+win:
+  target: [nsis]
+nsis:
+  oneClick: false
+  perMachine: false
+linux:
+  target: [AppImage, deb]
+  category: Development
