@@ -1,0 +1,17 @@
+{
+  "name": "@sqa/browser-runtime",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@sqa/shared": "workspace:*",
+    "axe-core": "4.14.1"
+  },
+  "devDependencies": {
+    "@sqa/demo-target": "workspace:*",
+    "@sqa/policy-engine": "workspace:*"
+  }
+}
