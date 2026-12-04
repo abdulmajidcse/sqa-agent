@@ -217,6 +217,15 @@ const planErr = <T>(fn: () => T) => {
   }
 };
 
+/** A short report title, recorded for the report heading. */
+export const ReportTitle = z
+  .string()
+  .min(3)
+  .max(120)
+  .describe(
+    'Short title for the report naming what was tested, e.g. "Checkout and wholesale flows, shop.example.com". Not the user\'s request.',
+  );
+
 export const testingTools: AnyTool<ToolContext>[] = [
   defineTool({
     ...base(
@@ -622,7 +631,7 @@ export const testingTools: AnyTool<ToolContext>[] = [
   defineTool({
     ...base(
       "test_add_dependency",
-      "Make one case depend on another; the dependent case can only PASS if the dependency passed.",
+      "Make one case depend on another: run the dependency first. A dependent case still gets its own verdict from its own steps and assertions.",
     ),
     input: z.object({ caseId: Id, dependsOn: Id }).strict(),
     output: z.object({ id: z.string(), dependsOn: z.array(z.string()) }),
@@ -666,15 +675,27 @@ export const testingTools: AnyTool<ToolContext>[] = [
       "test_finish",
       "Declare that testing is finished. Unresolved cases will be closed as NOT_TESTED and listed in the report.",
     ),
-    input: z.object({ summary: z.string().min(3).max(4000) }).strict(),
+    input: z.object({ summary: z.string().min(3).max(4000), title: ReportTitle.optional() }).strict(),
     output: z.object({ unresolved: z.array(z.object({ id: z.string(), title: z.string() })) }),
-    handler: async ({ summary }: { summary: string }, ctx) => {
+    handler: async ({ summary, title }: { summary: string; title?: string }, ctx) => {
+      refuseUnfinished(ctx);
+      await recordTitle(ctx, title);
       ctx.finishRequested = true;
       await ctx.emit("finish_requested", { summary: ctx.redactor.text(summary) });
       return { unresolved: ctx.plan.unresolved().map((c) => ({ id: c.id, title: c.title })) };
     },
   }),
 ];
+
+/** Pushes back on finishing while planned cases or items listed in the brief are untested and the run could go on. */
+export function refuseUnfinished(ctx: ToolContext) {
+  const reason = ctx.finishPushback();
+  if (reason) throw new Error(reason);
+}
+
+export async function recordTitle(ctx: ToolContext, title: string | undefined) {
+  if (title) await ctx.emit("report_title", { title: ctx.redactor.text(title) });
+}
 
 async function recordVia(ctx: ToolContext, args: Record<string, unknown>) {
   const tool = testingTools.find((t) => t.name === "test_record_result")!;

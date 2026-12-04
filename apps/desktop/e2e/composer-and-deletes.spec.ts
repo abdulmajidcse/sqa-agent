@@ -4,6 +4,7 @@ import { delimiter, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type ElectronApplication, _electron as electron, expect, type Page, test } from "@playwright/test";
 import { type RunningDemo, startDemoTarget } from "@sqa/demo-target";
+import { createProject, signIn } from "./helpers";
 
 let app: ElectronApplication;
 let ui: Page;
@@ -80,9 +81,7 @@ test("settings: a saved provider is deleted after confirmation, with its stored 
 });
 
 test("knowledge: a document version is deleted after confirmation", async () => {
-  await ui.getByTestId("new-project").click();
-  await ui.getByLabel("Target URL").fill(`${demo.url}/`);
-  await ui.getByRole("button", { name: "Create project" }).click();
+  await createProject(ui);
   await ui.getByRole("button", { name: "Project knowledge" }).click();
   const dialog = ui.getByRole("dialog", { name: "Project knowledge" });
   const docs = dialog.getByTestId("knowledge-docs");
@@ -131,12 +130,14 @@ test("composer: files, pasted images and @-mentioned documents go to the agent w
 
   // `@` lists the project's documents; picking one inserts the mention.
   const goal = ui.getByLabel("Goal");
-  await goal.fill("Check visual appearance of the main pages using @log");
+  await goal.fill(`Check visual appearance of the main pages of ${demo.url}/ using @log`);
   await goal.press("End");
   await goal.pressSequentially("i");
   await expect(ui.getByRole("option", { name: /login-spec\.md/ })).toBeVisible();
   await goal.press("Enter");
-  await expect(goal).toHaveValue("Check visual appearance of the main pages using @login-spec.md ");
+  await expect(goal).toHaveValue(
+    `Check visual appearance of the main pages of ${demo.url}/ using @login-spec.md `,
+  );
   await expect(ui.getByTestId("mention-chip")).toContainText("@login-spec.md");
 
   // Goals longer than the old 4000-character limit are accepted.
@@ -148,6 +149,8 @@ test("composer: files, pasted images and @-mentioned documents go to the agent w
   await expect(ui.getByTestId("message-attachments")).toContainText("screen.png");
   await expect(ui.getByTestId("message-attachments")).toContainText("pasted.png");
   await expect(ui.getByTestId("message-attachments")).toContainText("@login-spec.md");
+  // The pages sit behind a sign-in; the agent asks for a test account in the chat.
+  await signIn(ui);
   await expect(ui.getByTestId("agent-state")).toHaveText("COMPLETED", { timeout: 120_000 });
   await expect(ui.getByTestId("attachment-chip")).toHaveCount(0);
 

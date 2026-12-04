@@ -183,8 +183,9 @@ export class ElectronBrowserHost implements BrowserHost {
   ) {
     if (this.downloadListener) this.session.off("will-download", this.downloadListener);
     this.downloadListener = (_e, item, wc) => {
-      const hostPageId =
-        [...this.pages.entries()].find(([, p]) => p.view.webContents === wc)?.[0] ?? "unknown";
+      // Chats on the same project share the session partition; each host handles only its own pages' downloads.
+      const hostPageId = [...this.pages.entries()].find(([, p]) => p.view.webContents === wc)?.[0];
+      if (!hostPageId) return;
       const id = `dl-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       // Quarantine: the file lands under an opaque name; it is never opened, only analysed.
       const path = join(dir, id);

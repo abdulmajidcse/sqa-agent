@@ -1,15 +1,25 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type ElectronApplication, _electron as electron, expect, type Page, test } from "@playwright/test";
 import { type RunningDemo, startDemoTarget } from "@sqa/demo-target";
+import { chooseMode } from "./helpers";
 
 let app: ElectronApplication;
 let ui: Page;
 let demo: RunningDemo;
 let dataDir: string;
 let exportDir: string;
+let workspace: string;
 let models: Server;
 let modelsUrl: string;
 const seenAuth: string[] = [];
@@ -21,6 +31,8 @@ test.beforeAll(async () => {
   dataDir = mkdtempSync(join(tmpdir(), "sqa-e2e-proj-"));
   exportDir = join(dataDir, "exports");
   mkdirSync(exportDir);
+  workspace = join(dataDir, "workspace");
+  mkdirSync(workspace);
   // A local OpenAI-style models endpoint, so the picker lists a provider's real answer without the network. It lists
   // one model twice, as some gateways do; that once blanked the window (Mantine throws on duplicate options).
   models = createServer((req, res) => {
@@ -36,7 +48,12 @@ test.beforeAll(async () => {
   const addr = models.address() as { port: number };
   modelsUrl = `http://127.0.0.1:${addr.port}/v1`;
   app = await electron.launch({
-    args: [join(import.meta.dirname, "..")],
+    // A fake microphone (a tone) for the dictation test, so no real device or prompt is involved.
+    args: [
+      join(import.meta.dirname, ".."),
+      "--use-fake-device-for-media-stream",
+      "--use-fake-ui-for-media-stream",
+    ],
     env: {
       ...process.env,
       SQA_DATA_DIR: dataDir,
@@ -45,6 +62,11 @@ test.beforeAll(async () => {
       SQA_E2E_NO_SHELL: "1",
       // Stands in for the native save dialog.
       SQA_E2E_EXPORT_DIR: exportDir,
+      // Stand in for the folder dialog, and for the home folder commands start in.
+      SQA_E2E_WORKSPACE_DIR: workspace,
+      SQA_WORKSPACE_DIR: join(dataDir, "home-stand-in"),
+      // The demo's results page stands in for the search engine.
+      SQA_SEARCH_URL: `${demo.url}/search?q={q}`,
     },
   });
   ui = await app.firstWindow();
@@ -143,62 +165,53 @@ test("model picker: lists the provider's models, accepts a typed name, and edits
   expect(after.find((p) => p.displayName === "Local gateway")!.model).toBe("local-large");
 });
 
-test("projects: created with only a name, then edited to add a target and choose the allowed actions", async () => {
+test("projects: created with only a name; the site comes from the chat and the mode from the composer", async () => {
   await ui.getByTestId("new-project").click();
   const create = ui.getByRole("dialog", { name: "New project" });
   await create.getByLabel("Name", { exact: true }).fill("Name only");
-  // No environment or test account fields to fill without a host.
-  await expect(create.getByRole("radiogroup", { name: "Environment" })).toHaveCount(0);
-  await expect(create.getByLabel("Test account username (optional)")).toBeDisabled();
+  // Only a name: no target, environment, mode or account fields.
+  await expect(create.getByRole("textbox")).toHaveCount(1);
+  await expect(create.getByLabel("Target URL")).toHaveCount(0);
   await create.getByRole("button", { name: "Create project" }).click();
   await expect(create).toBeHidden();
-  await expect(ui.getByTestId("no-target")).toBeVisible();
-  await expect(ui.getByRole("button", { name: "Start run" })).toBeDisabled();
-  await expect(ui.getByLabel("Goal")).toHaveAttribute("placeholder", "Add a target URL to the project first");
+  await expect(ui.getByTestId("project-site")).toContainText("No site yet");
+  await expect(ui.getByLabel("Goal")).toBeEnabled();
 
-  await ui.getByTestId("no-target").getByRole("button", { name: "Add target URL" }).click();
+  // Without an address in the message or the browser, the message is a general chat: answered, no site set.
+  await ui.getByTestId("model-menu").click();
+  await ui.getByRole("option", { name: /mock-sqa-1/ }).click();
+  await ui.getByLabel("Goal").fill("Check visual appearance of the help pages.");
+  await ui.getByRole("button", { name: "Start run" }).click();
+  await expect(ui.getByTestId("agent-state")).toHaveText("COMPLETED", { timeout: 60_000 });
+  await expect(ui.getByTestId("assistant-message").last()).toContainText("You said:");
+  await expect(ui.getByTestId("project-site")).toContainText("No site yet");
+  await ui.getByTestId("new-chat").click();
+
+  // Renaming keeps the project; the mode menu cycles with Shift+Tab and is remembered.
+  await ui.getByTestId("edit-project").click();
   const edit = ui.getByRole("dialog", { name: "Edit project" });
   await expect(edit.getByLabel("Name", { exact: true })).toHaveValue("Name only");
   await edit.getByLabel("Name", { exact: true }).fill("Help pages");
-  await edit.getByLabel("Target URL").fill(`${demo.url}/help`);
-  await edit.locator("label", { hasText: "Read-only" }).click();
-  await expect(edit.getByTestId("mode-help")).toContainText(
-    "Creating, changing, uploading and deleting are blocked",
-  );
-  await edit.getByRole("button", { name: "Save project" }).click();
+  await edit.getByRole("button", { name: "Save" }).click();
   await expect(edit).toBeHidden();
-
-  await expect(ui.getByTestId("no-target")).toHaveCount(0);
-  await expect(ui.getByTestId("action-mode")).toHaveText("Read-only");
-  await expect(ui.getByText(`${demo.url}/help`, { exact: true })).toBeVisible();
   const projects = (await invoke("projects:list")) as { id: string; name: string }[];
   expect(projects.map((p) => p.name)).toEqual(["Help pages"]);
-  const envs = (await invoke("projects:environments", { projectId: projects[0]!.id })) as {
-    baseUrl: string;
-    actionMode: string;
-    allowedDomains: string[];
-  }[];
-  expect(envs).toHaveLength(1);
-  expect(envs[0]!.actionMode).toBe("read_only");
-  expect(envs[0]!.allowedDomains).toContain(new URL(demo.url).hostname);
 
-  // Switching back to Automatic is saved too.
-  await ui.getByTestId("edit-project").click();
-  await edit.locator("label", { hasText: "Automatic" }).click();
-  await edit.getByRole("button", { name: "Save project" }).click();
-  await expect(ui.getByTestId("action-mode")).toHaveText("Automatic");
-  await ui.getByTestId("edit-project").click();
-  await edit.locator("label", { hasText: "Read-only" }).click();
-  await edit.getByRole("button", { name: "Save project" }).click();
-  await expect(ui.getByTestId("action-mode")).toHaveText("Read-only");
+  await expect(ui.getByTestId("mode-menu")).toHaveText("Auto");
+  await ui.getByLabel("Goal").focus();
+  await ui.keyboard.press("Shift+Tab");
+  await expect(ui.getByTestId("mode-menu")).toHaveText("Accept changes");
+  await chooseMode(ui, "Read-only");
 });
 
 test("reports: a finished run downloads as PDF, Word and Markdown", async () => {
   await ui.getByTestId("model-menu").click();
   await ui.getByRole("option", { name: /mock-sqa-1/ }).click();
-  await ui.getByLabel("Goal").fill("Check visual appearance of the help pages.");
+  await ui.getByLabel("Goal").fill(`Check visual appearance of the help pages at ${demo.url}/help`);
   await ui.getByRole("button", { name: "Start run" }).click();
   await expect(ui.getByTestId("agent-state")).toHaveText("COMPLETED", { timeout: 120_000 });
+  // The project's site now comes from the message.
+  await expect(ui.getByTestId("project-site")).toContainText(new URL(demo.url).host);
 
   const expectFile = async (ext: string) => {
     await expect
@@ -220,8 +233,9 @@ test("reports: a finished run downloads as PDF, Word and Markdown", async () => 
     if (ext === "md") {
       const md = file.toString("utf8");
       expect(md.startsWith("# ")).toBe(true);
-      expect(md).toContain("Executive summary");
-      expect(md).toContain("**Allowed actions:** Read-only (chosen by the user)");
+      expect(md).toContain("## Test results");
+      expect(md).toContain("**Expected:**");
+      expect(md).not.toMatch(/run_[0-9a-f]{20}|case_[0-9a-f]{20}|Mock|tokens/);
     }
   }
   expect(readdirSync(exportDir).every((f) => f.startsWith("sqa-report-"))).toBe(true);
@@ -245,9 +259,94 @@ test("projects: deleting removes the project with its runs, evidence and reports
   await expect(edit).toBeHidden();
 
   expect(await invoke("projects:list")).toEqual([]);
-  await expect(ui.getByRole("button", { name: "Create your first project" })).toBeVisible();
+  // Its chats leave the sidebar with it; the no-project space is on screen and has none.
+  await expect(ui.getByTestId("no-project")).toHaveAttribute("data-active", "true");
+  await expect(ui.getByTestId("chat-item")).toHaveCount(0);
+  await expect(ui.getByText("No runs yet.")).toBeVisible();
+  for (const runId of runIds) await expect(invoke("runs:chat", { runId })).rejects.toThrow(/unknown run/);
   for (const id of runIds)
     for (const dir of ["runs", "evidence", "reports"]) expect(existsSync(join(dataDir, dir, id))).toBe(false);
   // Exports the user saved elsewhere are theirs; deleting the project leaves them.
   expect(readdirSync(exportDir)).toHaveLength(3);
+});
+
+test("no project: the browser works like a normal browser, and chats run without creating a project", async () => {
+  expect(await invoke("projects:list")).toEqual([]);
+  // Browsing needs no project and no chat; the browser is opened from the title bar.
+  if (!(await ui.getByLabel("Address").count()))
+    await ui.getByRole("button", { name: "Show browser" }).click();
+  const bar = ui.getByLabel("Address");
+  await bar.click();
+  await bar.fill(`${demo.url}/help`);
+  await bar.press("Enter");
+  await expect(bar).toHaveValue(`${demo.url}/help`);
+  await expect(ui.getByTestId("browser-tab")).toHaveCount(1);
+  await ui.getByRole("button", { name: "New tab" }).click();
+  await expect(ui.getByTestId("browser-tab")).toHaveCount(2);
+  await ui
+    .getByTestId("browser-tab")
+    .nth(1)
+    .getByRole("button", { name: /^Close/ })
+    .click();
+  await expect(ui.getByTestId("browser-tab")).toHaveCount(1);
+
+  // A chat starts without a project, lists under "No project", and reopens.
+  await ui.getByTestId("model-menu").click();
+  await ui.getByRole("option", { name: /mock-sqa-1/ }).click();
+  await ui.getByLabel("Goal").fill(`Check visual appearance of the help pages at ${demo.url}/help`);
+  await ui.getByRole("button", { name: "Start run" }).click();
+  await expect(ui.getByTestId("agent-state")).toHaveText("COMPLETED", { timeout: 120_000 });
+  expect(await invoke("projects:list")).toEqual([]);
+  await expect(ui.getByTestId("chat-item")).toHaveCount(1);
+  await ui.getByTestId("new-chat").click();
+  await ui.getByTestId("chat-item").click();
+  await expect(ui.getByTestId("agent-state")).toHaveText("COMPLETED");
+  await expect(ui.getByText("Could not open the chat")).toHaveCount(0);
+});
+
+test("general chat: answers without a site, runs a command in the chosen folder and searches the web", async () => {
+  writeFileSync(join(workspace, "todo.txt"), "ship the release\n");
+  await ui.getByTestId("new-chat").click();
+  if (await ui.getByLabel("Address").count()) await ui.getByRole("button", { name: "Hide browser" }).click();
+  // Commands start in the chosen folder.
+  await ui.getByTestId("workspace-menu").click();
+  await ui.getByRole("menuitem", { name: "Choose folder…" }).click();
+  await expect(ui.getByTestId("workspace-menu")).toHaveText("workspace");
+  await chooseMode(ui, "Auto");
+  await ui.getByTestId("model-menu").click();
+  await ui.getByRole("option", { name: /mock-sqa-1/ }).click();
+  await ui.getByLabel("Goal").fill("What is left to do? Run `cat todo.txt` and tell me.");
+  await ui.getByRole("button", { name: "Start run" }).click();
+  await expect(ui.getByTestId("agent-state")).toHaveText("COMPLETED", { timeout: 60_000 });
+  // The command ran without asking (Auto), and its output is in the answer; no test report for a chat.
+  await expect(ui.getByTestId("feed-tool").filter({ hasText: "Ran" })).toContainText("cat todo.txt");
+  await expect(ui.getByText("ship the release").last()).toBeVisible();
+  await expect(ui.getByTestId("chat-report")).toHaveCount(0);
+  // A chat that only talks never opens the browser.
+  await expect(ui.getByLabel("Address")).toHaveCount(0);
+
+  // A follow-up in the same chat searches the web and links the results.
+  await ui.getByLabel("Goal").fill("Now search the web for help pages.");
+  await ui.getByLabel("Goal").press("Enter");
+  await expect(ui.getByTestId("feed-tool").filter({ hasText: "Searched the web" })).toBeVisible({
+    timeout: 60_000,
+  });
+  await expect(ui.getByRole("link", { name: "Help pages for help pages" })).toBeVisible({ timeout: 60_000 });
+  await expect(ui.getByText("Sponsored")).toHaveCount(0);
+});
+
+test("dictation: the mic records, the chosen provider transcribes, and the text lands in the message", async () => {
+  await ui.getByTestId("new-chat").click();
+  await ui.getByLabel("Goal").fill("Please");
+  // The menu lists providers that can transcribe and the language.
+  await ui.getByTestId("dictation-menu").click();
+  await expect(ui.getByRole("menuitem", { name: /Deterministic mock/ })).toBeVisible();
+  await ui.getByRole("menuitem", { name: "English" }).click();
+  // Chromium's fake microphone (launch switches) stands in for a real one; the mock transcribes.
+  await ui.getByTestId("dictate").click();
+  await expect(ui.getByRole("button", { name: "Stop dictation" })).toBeVisible();
+  await expect(ui.getByTestId("dictation-timer")).toHaveText("0:01", { timeout: 5000 });
+  await ui.getByRole("button", { name: "Stop dictation" }).click();
+  await expect(ui.getByLabel("Goal")).toHaveValue("Please Check the login page", { timeout: 15_000 });
+  await expect(ui.getByRole("button", { name: "Dictate" })).toBeEnabled();
 });

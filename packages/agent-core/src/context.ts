@@ -46,7 +46,10 @@ export interface DownloadAnalyzer {
 
 export interface HumanBridge {
   /** Resolves when the user has answered. `kind` explains why; the user may take control in between. */
-  requestUserInput(request: { kind: string; prompt: string }): Promise<{ completed: boolean; note?: string }>;
+  requestUserInput(request: {
+    kind: string;
+    prompt: string;
+  }): Promise<{ completed: boolean; note?: string; secretRef?: string }>;
 }
 
 /** Everything a tool handler may touch. Tools receive this; the model never does. */
@@ -62,6 +65,10 @@ export interface ToolContext {
     qaRecordPrefixes: string[];
   };
   browser: BrowserSession;
+  /** Folder the system tools work in (commands start there; file tools stay inside it). None: system tools are off. */
+  workspace?: string;
+  /** Aborted when the run is cancelled, so long commands and fetches stop with it. */
+  signal: AbortSignal;
   plan: TestPlan;
   discoveries: Map<string, DiscoveryRecord & { detail: string; url?: string | null }>;
   evidence: EvidenceService;
@@ -89,4 +96,10 @@ export interface ToolContext {
   rememberObservation(elements: { id: string; name: string }[]): void;
   finishRequested: boolean;
   completeRequested: { summary: string } | null;
+  /**
+   * Why the agent may not finish yet, or undefined when it may: cases without a result, or items the goal's brief lists
+   * that have no case. Only while it could keep testing (budget left, no wrap-up), and again only after it made
+   * progress since the last push-back, so the QA is completed rather than abandoned, but a stuck agent can still stop.
+   */
+  finishPushback(): string | undefined;
 }

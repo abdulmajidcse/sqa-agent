@@ -294,10 +294,39 @@ fetch("/api/widgets/recent-activity").then(r => { document.getElementById("activ
         );
       }
       if (path === "/api/widgets/recent-activity") return json(res, 503, { error: "upstream timeout" });
+      // Order page buttons that open browser-native dialogs: print (the OS print window) and a confirm.
+      if (path === "/assets/order.js" && method === "GET") {
+        return send(
+          res,
+          200,
+          `document.getElementById("print-receipt")?.addEventListener("click", () => window.print());
+document.getElementById("archive-order")?.addEventListener("click", () => {
+  document.getElementById("archive-result").textContent = confirm("Archive this order?") ? "Archived." : "Archive cancelled.";
+});`,
+          { "content-type": "text/javascript" },
+        );
+      }
 
       // Public help pages: a same-site popup and an off-site link, for testing popup and navigation guards, and a
       // controlled accessibility defect (an image without alt text).
       // The off-site host uses the reserved .invalid TLD, so it can never resolve to a real site.
+      // A search results page in DuckDuckGo's HTML markup, so the agent's web_search can be tested offline. Results
+      // point back at this server's own pages.
+      if (path === "/search" && method === "GET") {
+        const q = (url.searchParams.get("q") ?? "").replace(/[<>&"]/g, "");
+        const result = (href: string, title: string, snippet: string) =>
+          `<div class="result results_links web-result"><h2 class="result__title"><a class="result__a" href="${href}">${title}</a></h2><a class="result__snippet" href="${href}">${snippet}</a></div>`;
+        const origin = `http://${req.headers.host}`;
+        return send(
+          res,
+          200,
+          `<!doctype html><html><head><title>${q} - Search</title></head><body>
+<div class="result results_links result--ad"><a class="result__a" href="${origin}/ad">Sponsored</a></div>
+${result(`${origin}/help`, `Help pages for ${q}`, "Contact support and partner documentation.")}
+${result(`${origin}/login`, "Sign in", "Sign in to the demo shop.")}
+</body></html>`,
+        );
+      }
       if (path === "/help" && method === "GET") {
         return send(
           res,
@@ -455,8 +484,10 @@ ${error ? `<p class="error" role="alert">${esc(error)}</p>` : ""}
 ${o.attachment ? `<dt>Attachment</dt><dd>${esc(o.attachment.name)} (${o.attachment.size} bytes)</dd>` : ""}
 </dl>
 ${next ? `<form method="post" action="/orders/${esc(o.id)}/status"><input type="hidden" name="to" value="${next}"><button type="submit">Mark as ${next}</button></form>` : "<p>This order is complete.</p>"}
-<p><a href="/orders/${esc(o.id)}/invoice.txt" download>Download invoice</a></p></div>
-<div class="card"><h2>History</h2><ol>${o.history.map((h) => `<li>${esc(h.status)} — ${esc(h.at)}</li>`).join("")}</ol></div>`,
+<p><a href="/orders/${esc(o.id)}/invoice.txt" download>Download invoice</a></p>
+<p><button type="button" id="print-receipt">Print receipt</button> <button type="button" id="archive-order">Archive order</button> <span id="archive-result" role="status"></span></p></div>
+<div class="card"><h2>History</h2><ol>${o.history.map((h) => `<li>${esc(h.status)} — ${esc(h.at)}</li>`).join("")}</ol></div>
+<script src="/assets/order.js"></script>`,
             session,
           ),
         );

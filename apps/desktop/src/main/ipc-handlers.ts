@@ -5,6 +5,7 @@ import type { ActionMode, EnvironmentKind } from "@sqa/shared";
 import { dialog, type IpcMainInvokeEvent, ipcMain, shell, type WebContents } from "electron";
 import { MAX_ATTACHMENTS } from "../shared/channels";
 import { type InvokeChannel, invokeSchemas } from "../shared/ipc";
+import { addressToUrl } from "./address";
 import type { AppService } from "./app-service";
 
 type Handler = (input: never, e: IpcMainInvokeEvent) => unknown;
@@ -15,7 +16,11 @@ type Handler = (input: never, e: IpcMainInvokeEvent) => unknown;
  */
 export function registerIpc(app: AppService, appContents: () => WebContents | undefined) {
   const handlers: { [C in InvokeChannel]: Handler } = {
-    "app:info": () => ({ version: app.appVersion, activeRunId: app.activeRunId ?? null }),
+    "app:info": () => ({
+      version: app.appVersion,
+      activeRunId: app.activeRunId ?? null,
+      activeRunIds: app.activeRunIds,
+    }),
     "projects:list": () => app.repos.projects.list(),
     "projects:create": (i: { name: string; description?: string }) => app.repos.projects.create(i),
     "projects:update": async ({
@@ -31,8 +36,29 @@ export function registerIpc(app: AppService, appContents: () => WebContents | un
       return p;
     },
     "projects:remove": ({ projectId }: { projectId: string }) => app.deleteProject(projectId),
+    // General chats' environment (no site) is internal; the UI shows only target sites.
     "projects:environments": async ({ projectId }: { projectId: string }) =>
-      (await app.repos.projects.get(projectId))?.environments ?? [],
+      ((await app.repos.projects.get(projectId))?.environments ?? []).filter(
+        (e) => e.baseUrl !== "about:blank",
+      ),
+    "projects:workspace": async ({ projectId }: { projectId: string }) => {
+      const p = await app.repos.projects.get(projectId);
+      if (!p) throw new Error("unknown project");
+      return { workspaceDir: p.workspaceDir, effective: app.workspaceFor(p.workspaceDir) };
+    },
+    "projects:pickWorkspace": async ({ projectId, clear }: { projectId: string; clear?: boolean }) => {
+      if (clear) return app.setWorkspace(projectId, null);
+      // e2e tests set SQA_E2E_WORKSPACE_DIR instead of driving the native folder dialog.
+      const e2e = process.env.SQA_E2E_WORKSPACE_DIR;
+      const r = e2e
+        ? { canceled: false, filePaths: [e2e] }
+        : await dialog.showOpenDialog({
+            title: "Choose a working folder",
+            properties: ["openDirectory", "createDirectory"],
+          });
+      if (r.canceled || !r.filePaths[0]) return null;
+      return app.setWorkspace(projectId, r.filePaths[0]);
+    },
     "environments:add": (i: Parameters<AppService["repos"]["projects"]["addEnvironment"]>[0]) =>
       app.repos.projects.addEnvironment(i),
     "environments:update": (i: {
@@ -154,6 +180,9 @@ export function registerIpc(app: AppService, appContents: () => WebContents | un
     "attachments:add": ({ files }: { files: { name: string; data: string }[] }) =>
       app.attachFiles(files.map((f) => ({ name: f.name, data: Buffer.from(f.data, "base64") }))),
     "attachments:discard": ({ token }: { token: string }) => app.discardAttachment(token),
+    "voice:providers": () => app.voiceProviders(),
+    "voice:transcribe": (i: { providerId: string; mimeType: string; data: string; language?: string }) =>
+      app.transcribe({ ...i, audio: Buffer.from(i.data, "base64") }),
     "runs:start": (i: Parameters<AppService["startRun"]>[0]) => app.startRun(i),
     "runs:cancel": ({ runId }: { runId: string }) => app.cancelRun(runId),
     "runs:list": ({ projectId }: { projectId: string }) => app.repos.runs.listForProject(projectId),
@@ -165,6 +194,14 @@ export function registerIpc(app: AppService, appContents: () => WebContents | un
     "runs:resumeInfo": ({ runId }: { runId: string }) => app.resumeInfo(runId),
     "runs:resume": (i: { runId: string; providerId: string; model?: string }) => app.resumeRun(i),
     "runs:discard": ({ runId }: { runId: string }) => app.discardRun(runId),
+    "runs:continue": (i: Parameters<AppService["continueRun"]>[0]) => app.continueRun(i),
+    "runs:message": (i: Parameters<AppService["sendMessage"]>[0]) => app.sendMessage(i),
+    "runs:chat": ({ runId }: { runId: string }) => app.chatHistory(runId),
+    "runs:show": ({ runId, projectId }: { runId: string | null; projectId?: string }) =>
+      app.showRun(runId, projectId),
+    "runs:mode": ({ runId, mode }: { runId: string; mode: ActionMode }) => app.setRunMode(runId, mode),
+    "files:search": ({ query }: { query: string }) => app.searchFiles(query),
+    "files:attach": ({ token }: { token: string }) => app.attachFound(token),
     "runs:approve": ({
       approvalId,
       decision,
@@ -176,6 +213,43 @@ export function registerIpc(app: AppService, appContents: () => WebContents | un
       app.returnControl(runId, completed, note),
     "browser:bounds": (b: { x: number; y: number; width: number; height: number; visible: boolean }) =>
       app.setBrowserBounds(b),
+    "control:credentials": ({
+      runId,
+      username,
+      password,
+    }: {
+      runId: string;
+      username: string;
+      password: string;
+    }) => app.submitCredentials(runId, username, password),
+    "browser:tabs": ({ projectId }: { projectId: string }) => app.browserTabs(projectId),
+    "browser:navigate": ({ projectId, address }: { projectId: string; address: string }) => {
+      app.userBrowser(projectId).navigate(address);
+      return app.browserTabs(projectId);
+    },
+    "browser:newTab": ({ projectId, address }: { projectId: string; address?: string }) => {
+      const b = app.userBrowser(projectId);
+      b.newTab(address ? addressToUrl(address) : undefined);
+      return b.list();
+    },
+    "browser:switchTab": ({ projectId, tabId }: { projectId: string; tabId: string }) => {
+      app.userBrowser(projectId).switchTab(tabId);
+      return app.browserTabs(projectId);
+    },
+    "browser:closeTab": ({ projectId, tabId }: { projectId: string; tabId: string }) => {
+      app.userBrowser(projectId).closeTab(tabId);
+      return app.browserTabs(projectId);
+    },
+    "browser:history": ({
+      projectId,
+      action,
+    }: {
+      projectId: string;
+      action: "back" | "forward" | "reload" | "stop";
+    }) => {
+      app.userBrowser(projectId).history(action);
+      return app.browserTabs(projectId);
+    },
     "reports:open": async ({
       runId,
       format,

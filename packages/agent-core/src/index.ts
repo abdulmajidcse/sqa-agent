@@ -1,3 +1,4 @@
+export * from "./compaction";
 export * from "./context";
 export * from "./guards";
 export * from "./harness/run-factory";

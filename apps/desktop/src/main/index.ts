@@ -48,7 +48,16 @@ async function createWindow() {
   // The app UI never navigates or opens windows.
   wc.on("will-navigate", (e) => e.preventDefault());
   wc.setWindowOpenHandler(() => ({ action: "deny" }));
-  wc.session.setPermissionRequestHandler((_w, _p, cb) => cb(false));
+  // The app window may use the microphone for dictation, and nothing else. Target views and the user's browser use
+  // their own partitions, where every permission stays denied.
+  wc.session.setPermissionRequestHandler((w, permission, cb, details) => {
+    const types = "mediaTypes" in details ? (details.mediaTypes ?? []) : [];
+    cb(w === wc && permission === "media" && types.length > 0 && types.every((t) => t === "audio"));
+  });
+  wc.session.setPermissionCheckHandler(
+    (w, permission, _origin, details) =>
+      w === wc && permission === "media" && (!details.mediaType || details.mediaType === "audio"),
+  );
 
   service = new AppService(
     app.getPath("userData"),

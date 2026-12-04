@@ -1,6 +1,9 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { basename, isAbsolute, join, normalize, relative } from "node:path";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { readdir } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, normalize, relative, sep } from "node:path";
 import {
+  type AgentRuntime,
   type ApprovalDecision,
   createRun,
   type HumanInterface,
@@ -14,14 +17,18 @@ import { analyzeFile, sniff } from "@sqa/file-analysis";
 import { FixtureManager } from "@sqa/fixture-manager";
 import { extractDocument, KnowledgeService } from "@sqa/knowledge-service";
 import {
+  audioFormat,
+  canTranscribe,
   createProvider,
   listModels,
   PROVIDER_PRESETS,
   ProviderConfig,
   SYSTEM_PROMPT,
+  transcribe,
+  transcriptionModel,
 } from "@sqa/model-gateway";
-import { isProductionLike } from "@sqa/policy-engine";
-import { buildReportModel, renderDocx, renderHtml, renderMarkdown } from "@sqa/report-engine";
+import { classifyUrl, isProductionLike } from "@sqa/policy-engine";
+import { buildReportModel, renderDocx, renderHtml, renderMarkdown, reportTitle } from "@sqa/report-engine";
 import {
   type ActionMode,
   ATTACHMENT_IMAGE_TYPES,
@@ -39,6 +46,7 @@ import {
   type Cipher,
   type CredentialStore,
   createRepositories,
+  DEFAULT_PROJECT_ID,
   EncryptedFileCredentialStore,
   EnvCredentialStore,
   LayeredCredentialStore,
@@ -46,8 +54,18 @@ import {
   type Repositories,
   type Storage,
 } from "@sqa/storage";
-import { type BaseWindow, BrowserWindow, session as electronSession } from "electron";
+import { type BaseWindow, BrowserWindow, session as electronSession, Notification } from "electron";
+import { type EventChannel, NO_PROJECT_ID } from "../shared/channels";
+import { type Attention, attentionNotice } from "./attention";
 import { ElectronBrowserHost } from "./electron-host";
+import { UserBrowser } from "./user-browser";
+
+/** Address of a general chat's environment: no target site, so its browser may visit any site. */
+const GENERAL_URL = "about:blank";
+
+// The renderer names the no-project space without importing storage; the two ids must agree.
+const _sameNoProjectId: typeof DEFAULT_PROJECT_ID = NO_PROJECT_ID;
+void _sameNoProjectId;
 
 interface VisualInline {
   name: string;
@@ -67,7 +85,33 @@ const MOCK_ENABLED = !!process.env.SQA_ENABLE_MOCK;
 /** The largest image the Anthropic API accepts. */
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_ATTACHMENT_CHARS = 200_000;
-
+/** Largest file `@` mentions read from disk. */
+const MAX_MENTION_FILE_BYTES = 25 * 1024 * 1024;
+/** Chats that may run at the same time. Each has its own browser view and model requests. */
+const MAX_ACTIVE_RUNS = 4;
+/** Folders `@` file search never walks into: dependencies, build output, caches and OS internals. */
+const SKIP_DIRS = new Set([
+  "node_modules",
+  ".git",
+  ".hg",
+  ".svn",
+  "dist",
+  "build",
+  "out",
+  ".next",
+  ".cache",
+  ".venv",
+  "venv",
+  "__pycache__",
+  "target",
+  "Library",
+  "AppData",
+  "Applications",
+  ".Trash",
+  "Pictures/Photos Library.photoslibrary",
+]);
+/** Files `@` can mention: the formats attachments read. */
+const MENTIONABLE = /\.(md|markdown|txt|pdf|docx|html?|csv|json|xlsx|png|jpe?g|gif|webp|ya?ml|feature|log)$/i;
 /** Electron safeStorage (Keychain / DPAPI / libsecret) as the credential cipher. */
 export function safeStorageCipher(ss: Electron.SafeStorage): Cipher {
   return {
@@ -89,7 +133,12 @@ interface ActiveRun {
   session: BrowserSession;
   cancel: () => void;
   approvals: Map<string, (d: ApprovalDecision) => void>;
-  userInput: ((r: { completed: boolean; note?: string }) => void) | null;
+  userInput:
+    | ((r: { completed: boolean; note?: string; secrets?: { username?: string; password?: string } }) => void)
+    | null;
+  /** The kind of the pending user-input request ("credentials", "otp", …). */
+  userInputKind?: string;
+  runtime: AgentRuntime;
 }
 
 /**
@@ -104,14 +153,23 @@ export class AppService {
   private readonly knowledge: KnowledgeService;
   /** Files picked in the composer, held here until the run starts; the renderer only gets a token and a preview. */
   private readonly pendingAttachments = new Map<string, Attachment>();
-  private active: ActiveRun | undefined;
+  /** Running chats by run id. Only the one shown in the UI has its browser view visible. */
+  private readonly active = new Map<string, ActiveRun>();
+  /** The run whose browser view is in the browser pane. */
+  private shownRunId: string | undefined;
+  /** Paths found by `@` file search, by token; the renderer only ever sees tokens and display names. */
+  private readonly foundFiles = new Map<string, string>();
   private bounds = { x: 0, y: 0, width: 0, height: 0, visible: false };
+  /** The user's own browsing per project, shown when no running chat is on screen. */
+  private readonly userBrowsers = new Map<string, UserBrowser>();
+  /** The project whose browser the pane shows when no running chat is on screen. */
+  private shownProjectId: string | undefined;
 
   constructor(
     readonly dataDir: string,
     cipher: Cipher,
     private readonly window: BaseWindow,
-    private readonly send: (channel: "run:update", payload: unknown) => void,
+    private readonly send: (channel: EventChannel, payload: unknown) => void,
     readonly appVersion: string,
   ) {
     mkdirSync(dataDir, { recursive: true });
@@ -129,6 +187,7 @@ export class AppService {
   }
 
   async init() {
+    await this.repos.projects.ensureDefault();
     await FixtureManager.ensureBuiltins(this.repos.fixtures, join(this.dataDir, "fixtures"));
     // The mock provider is for tests only: it is created and listed only when SQA_ENABLE_MOCK is set.
     if (MOCK_ENABLED && !(await this.repos.providers.list()).some((p) => p.type === "mock"))
@@ -185,12 +244,33 @@ export class AppService {
    * and reports), files under the data directory, visual baselines, the browser profile, and the secrets referenced
    * by its environments. Refused while one of its runs is active.
    */
+  /**
+   * The folder a chat's commands and file tools work in: the project's chosen folder if it still exists, else the
+   * home folder (`SQA_WORKSPACE_DIR` in tests), like a terminal that opens there.
+   */
+  workspaceFor(dir: string | null) {
+    const chosen = dir && existsSync(dir) && statSync(dir).isDirectory() ? dir : undefined;
+    return chosen ?? (process.env.SQA_WORKSPACE_DIR || homedir());
+  }
+
+  /** Sets the project's working folder; the dialog in ipc-handlers picks it. */
+  async setWorkspace(projectId: string, dir: string | null) {
+    if (dir !== null && !(existsSync(dir) && statSync(dir).isDirectory())) throw new Error("not a folder");
+    const p = await this.repos.projects.update(projectId, { workspaceDir: dir });
+    if (!p) throw new Error("unknown project");
+    return { workspaceDir: p.workspaceDir, effective: this.workspaceFor(p.workspaceDir) };
+  }
+
   async deleteProject(projectId: string) {
-    if (this.active?.projectId === projectId)
+    if ([...this.active.values()].some((r) => r.projectId === projectId))
       throw new Error("stop the running test before deleting this project");
+    if (projectId === DEFAULT_PROJECT_ID)
+      throw new Error("chats without a project can't be deleted this way");
     const project = await this.repos.projects.get(projectId);
     if (!project) throw new Error("unknown project");
     const refs = project.environments.flatMap((e) => Object.values(e.credentialRefs));
+    this.userBrowsers.get(projectId)?.dispose();
+    this.userBrowsers.delete(projectId);
     const runIds = (await this.repos.projects.remove(projectId)) ?? [];
     for (const runId of runIds)
       for (const dir of ["runs", "evidence", "reports"])
@@ -203,7 +283,7 @@ export class AppService {
       .clearStorageData()
       .catch(() => undefined);
     this.log.info("project deleted", { projectId, runs: runIds.length });
-    return { removed: true, runs: runIds.length };
+    return { removed: true, runs: runIds.length, runIds };
   }
 
   /**
@@ -343,39 +423,39 @@ export class AppService {
 
   /**
    * Builds a finished run's report as PDF, Word or Markdown. The PDF is the HTML report printed by Chromium in a hidden,
-   * sandboxed window with JavaScript off; screenshots are inlined as data URLs so the page needs no file access.
+   * sandboxed window with JavaScript off. The readable report holds no screenshots, ids or file paths, so it can be
+   * handed on as it is.
    */
   async exportReport(runId: string, format: "pdf" | "docx" | "md") {
     const input = await reportInput(this.repos, runId, { appVersion: this.appVersion });
     if (!input.run.endedAt) throw new Error("the run has not finished yet");
     const model = buildReportModel(input);
-    const name = `sqa-report-${input.project.name.replace(/[^A-Za-z0-9._-]+/g, "-").slice(0, 60)}-${runId}`;
+    const name = `sqa-report-${reportTitle(model)
+      .replace(/[^A-Za-z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 80)}`;
     if (format === "md") return { name: `${name}.md`, data: Buffer.from(renderMarkdown(model)) };
     if (format === "docx") return { name: `${name}.docx`, data: await renderDocx(model) };
-    const html = renderHtml(model, (path) => this.evidenceDataUrl(runId, path), { print: true });
+    const html = renderHtml(model);
     const win = new BrowserWindow({
       show: false,
       webPreferences: { sandbox: true, javascript: false, contextIsolation: true, nodeIntegration: false },
     });
+    // A file, not a data: URL: a long report passes Chromium's 2 MB URL limit.
+    const dir = join(this.dataDir, "tmp");
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, `${newId("print")}.html`);
+    writeFileSync(file, html);
     try {
       // Nothing in the report should load anything; a navigation away would mean an injected link was followed.
       win.webContents.on("will-navigate", (e) => e.preventDefault());
-      await win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+      await win.loadFile(file);
       const pdf = await win.webContents.printToPDF({ printBackground: true, pageSize: "A4" });
       return { name: `${name}.pdf`, data: pdf };
     } finally {
       win.destroy();
+      rmSync(file, { force: true });
     }
-  }
-
-  /** A screenshot as a data URL for the PDF, if it is a PNG inside the run's evidence directory; otherwise "#". */
-  private evidenceDataUrl(runId: string, path: string) {
-    const dir = join(this.dataDir, "evidence", runId);
-    const full = normalize(join(dir, path));
-    const rel = relative(dir, full);
-    if (!rel || rel.startsWith("..") || isAbsolute(rel) || !full.endsWith(".png") || !existsSync(full))
-      return "#";
-    return `data:image/png;base64,${readFileSync(full).toString("base64")}`;
   }
 
   /** Writes an exported report to a path the user chose in the save dialog. */
@@ -413,7 +493,11 @@ export class AppService {
   }
 
   get activeRunId() {
-    return this.active?.runId;
+    return [...this.active.keys()].at(-1);
+  }
+
+  get activeRunIds() {
+    return [...this.active.keys()];
   }
 
   providerPresets() {
@@ -438,7 +522,7 @@ export class AppService {
   async deleteProvider(id: string) {
     const row = await this.repos.providers.get(id);
     if (!row || (row.type === "mock" && !MOCK_ENABLED)) throw new Error("unknown provider");
-    if (this.active?.providerId === id)
+    if ([...this.active.values()].some((r) => r.providerId === id))
       throw new Error("stop the running test before deleting this provider");
     await this.repos.providers.delete(id);
     const shared = (await this.repos.providers.list()).some((p) => p.apiKeyRef === row.apiKeyRef);
@@ -477,6 +561,37 @@ export class AppService {
     return listModels(input.type, input.baseUrl, input.apiKey || undefined);
   }
 
+  /** Saved providers that can transcribe dictation (OpenAI-style ones; Anthropic has no speech-to-text API). */
+  async voiceProviders() {
+    return (await this.listProviders())
+      .filter((p) => p.type === "mock" || canTranscribe(p.type as ProviderConfig["type"]))
+      .map((p) => ({
+        id: p.id,
+        displayName: p.displayName,
+        model: p.type === "mock" ? "mock" : transcriptionModel(p),
+      }));
+  }
+
+  /**
+   * Dictation: the recording goes to the chosen provider's speech-to-text endpoint and only the text comes back. The
+   * audio is never written to disk, logged or sent to the agent. The test mock answers with a fixed sentence.
+   */
+  async transcribe(input: { providerId: string; mimeType: string; audio: Buffer; language?: string }) {
+    const cfg = await this.providerConfig(input.providerId);
+    if (cfg.type === "mock") {
+      audioFormat(input.mimeType);
+      return { text: "Check the login page" };
+    }
+    const key = cfg.apiKeyRef ? await this.credentials.get(cfg.apiKeyRef) : undefined;
+    const { text } = await transcribe(cfg, key, {
+      audio: input.audio,
+      mimeType: input.mimeType,
+      ...(input.language ? { language: input.language } : {}),
+    });
+    this.log.info("dictation transcribed", { providerId: cfg.id, bytes: input.audio.byteLength });
+    return { text };
+  }
+
   async testProvider(id: string) {
     const cfg = await this.providerConfig(id);
     const key = cfg.apiKeyRef ? await this.credentials.get(cfg.apiKeyRef) : undefined;
@@ -485,7 +600,113 @@ export class AppService {
 
   setBrowserBounds(b: { x: number; y: number; width: number; height: number; visible: boolean }) {
     this.bounds = b;
-    this.active?.host.setBounds(b, b.visible);
+    this.layoutViews();
+  }
+
+  /**
+   * Shows the browser view of the chat on screen; the others keep running hidden. With no running chat on screen,
+   * the pane shows the project's own browser, which the user drives like a normal browser.
+   */
+  showRun(runId: string | null, projectId?: string) {
+    this.shownRunId = runId ?? undefined;
+    if (projectId) this.shownProjectId = projectId;
+    this.layoutViews();
+    return { shown: !!runId && this.active.has(runId) };
+  }
+
+  private layoutViews() {
+    const shown = this.shownRunId && this.active.has(this.shownRunId) ? this.shownRunId : undefined;
+    for (const [id, r] of this.active) r.host.setBounds(this.bounds, this.bounds.visible && id === shown);
+    for (const [projectId, b] of this.userBrowsers)
+      b.setBounds(this.bounds, this.bounds.visible && !shown && projectId === this.shownProjectId);
+  }
+
+  /** The project's user browser, created (with no tabs) on first use. */
+  userBrowser(projectId: string) {
+    let b = this.userBrowsers.get(projectId);
+    if (!b) {
+      b = new UserBrowser({
+        window: this.window,
+        partition: `persist:project-${projectId}`,
+        onChange: (tabs) => this.send("browser:update", { projectId, tabs }),
+      });
+      this.userBrowsers.set(projectId, b);
+      this.layoutViews();
+    }
+    return b;
+  }
+
+  browserTabs(projectId: string) {
+    return this.userBrowsers.get(projectId)?.list() ?? [];
+  }
+
+  /**
+   * The project's environment for a run started from the composer. The target is the first web address in the goal,
+   * else (for a message about testing a site) the page open in the project's browser or the environment the project
+   * already has, else none: a general chat with any site allowed (`GENERAL_URL`). The project keeps
+   * one environment, re-pointed when the target changes; it is classified from its URL (unknown hosts count as
+   * production) and only its host is allowed.
+   */
+  async resolveEnvironment(projectId: string, goal: string) {
+    const project = await this.repos.projects.get(projectId);
+    if (!project) throw new Error("unknown project");
+    const fromGoal = goal.match(/https?:\/\/[^\s<>"'`)\]]+/i)?.[0]?.replace(/[.,;:!?]+$/, "");
+    const browsing = this.userBrowsers.get(projectId)?.activeUrl;
+    const existing = project.environments.find((e) => e.baseUrl !== GENERAL_URL);
+    // Without an address, the open page (or the project's site) is the target only for a message about testing a
+    // site; anything else, including work on code ("fix the failing tests in this folder"), is a general chat.
+    const aboutTesting =
+      /\b(test|qa|check|audit|verify|explore|smoke|regression|accessib\w*|a11y|log ?in|sign ?in|flows?|site|page)\b/i.test(
+        goal,
+      ) &&
+      !/\b(code|file|folder|repo|repository|script|command|terminal|function|compile|build|npm|git|unit tests?)\b/i.test(
+        goal,
+      );
+    const target =
+      fromGoal ??
+      (aboutTesting && browsing && !/google\.[a-z.]+\/search/.test(browsing) ? browsing : undefined);
+    if (!target) {
+      if (existing && aboutTesting) return existing;
+      // No site named: a general chat (questions, coding, research). Its browser may go anywhere.
+      return (
+        project.environments.find((e) => e.baseUrl === GENERAL_URL) ??
+        this.repos.projects.addEnvironment({
+          projectId,
+          name: "General chat",
+          baseUrl: GENERAL_URL,
+          kind: "production",
+          allowedDomains: ["*"],
+          credentialRefs: {},
+          qaRecordPrefixes: [],
+          actionMode: null,
+        })
+      );
+    }
+    const url = new URL(target);
+    url.hash = "";
+    // The run starts at the address given; the agent may move anywhere on that host.
+    const baseUrl = url.toString();
+    const host = url.hostname;
+    if (existing) {
+      if (existing.baseUrl === baseUrl) return existing;
+      const sameHost = new URL(existing.baseUrl).hostname === host;
+      const updated = await this.repos.projects.updateEnvironment(existing.id, {
+        name: host,
+        baseUrl,
+        ...(sameHost ? {} : { kind: classifyUrl(baseUrl).kind, allowedDomains: [host] }),
+      });
+      return updated!;
+    }
+    return this.repos.projects.addEnvironment({
+      projectId,
+      name: host,
+      baseUrl,
+      kind: classifyUrl(baseUrl).kind,
+      allowedDomains: [host],
+      credentialRefs: {},
+      qaRecordPrefixes: [],
+      actionMode: null,
+    });
   }
 
   /** Continues an interrupted run in a fresh browser session, with the provider chosen now. */
@@ -595,8 +816,11 @@ export class AppService {
 
   async startRun(input: {
     projectId: string;
-    environmentId: string;
+    /** Omitted: resolved from the goal and the project's browser (`resolveEnvironment`). */
+    environmentId?: string;
     providerId: string;
+    /** Mode picked in the composer; the environment's saved mode otherwise. */
+    mode?: ActionMode;
     /** Model picked in the composer for this run; the provider's saved model otherwise. */
     model?: string;
     goal: string;
@@ -606,15 +830,22 @@ export class AppService {
     mentions?: string[];
     scope?: ScopeProfile;
     resumeRunId?: string;
+    /** Continue this ended run in the same chat with a new message. */
+    followUp?: string;
   }) {
-    if (this.active) throw new Error("a run is already in progress");
+    if (this.active.size >= MAX_ACTIVE_RUNS)
+      throw new Error(`up to ${MAX_ACTIVE_RUNS} chats can run at once; wait for one to finish or stop it`);
+    if (input.resumeRunId && this.active.has(input.resumeRunId))
+      throw new Error("that chat is already running");
     const attachments = await this.collectAttachments(
       input.projectId,
       input.attachments ?? [],
       input.mentions ?? [],
     );
     for (const token of input.attachments ?? []) this.pendingAttachments.delete(token);
-    const env = await this.repos.projects.environment(input.environmentId);
+    const env = input.environmentId
+      ? await this.repos.projects.environment(input.environmentId)
+      : await this.resolveEnvironment(input.projectId, input.followUp ?? input.goal);
     if (!env || env.projectId !== input.projectId) throw new Error("unknown environment");
     const saved = await this.providerConfig(input.providerId);
     const cfg = input.model ? { ...saved, model: input.model } : saved;
@@ -623,10 +854,11 @@ export class AppService {
       throw new Error(`no secret stored for ${cfg.apiKeyRef}`);
     const provider = createProvider(cfg, apiKey);
     const allowed = env.allowedDomains.length ? env.allowedDomains : [new URL(env.baseUrl).hostname];
+    const project = await this.repos.projects.get(input.projectId);
     const host = new ElectronBrowserHost({
       window: this.window,
       partition: `persist:project-${input.projectId}`,
-      allowedHost: (h) => allowed.some((d) => h === d || h.endsWith(`.${d}`)),
+      allowedHost: (h) => allowed.some((d) => d === "*" || h === d || h.endsWith(`.${d}`)),
       onBlockedNavigation: (url) => {
         this.push(runIdRef.id, { type: "event", event: "navigation_blocked", payload: { url } });
         // Recorded in the run's audit log too, not only shown in the UI.
@@ -634,19 +866,25 @@ export class AppService {
           void this.repos.events.append(runIdRef.id, "navigation_blocked", { url }).catch(() => undefined);
       },
     });
-    host.setBounds(this.bounds, this.bounds.visible);
+    host.setBounds(this.bounds, false);
     const runIdRef = { id: "" };
     const approvals = new Map<string, (d: ApprovalDecision) => void>();
     const state: Partial<ActiveRun> = { approvals, userInput: null, host };
     const human: HumanInterface = {
-      approve: (request) => new Promise((resolve) => approvals.set(request.id, resolve)),
+      approve: (request) =>
+        new Promise((resolve) => {
+          approvals.set(request.id, resolve);
+          this.notify(runIdRef.id, input.goal, { kind: "approval", request });
+        }),
       userInput: async (request) => {
+        this.notify(runIdRef.id, input.goal, { kind: "input", request });
         // The user takes over the same browser view; the agent's actions are rejected until they return control.
         await state.session?.setController("user");
         this.push(runIdRef.id, { type: "controller", controller: "user" });
         this.push(runIdRef.id, { type: "event", event: "takeover", payload: { kind: request.kind } });
         return new Promise((resolve) => {
           state.userInput = resolve;
+          state.userInputKind = request.kind;
         });
       },
     };
@@ -655,15 +893,18 @@ export class AppService {
       credentials: this.credentials,
       dataDir: this.dataDir,
       projectId: input.projectId,
-      environmentId: input.environmentId,
+      environmentId: env.id,
+      ...(input.mode ? { actionMode: input.mode } : {}),
       providerConfigId: cfg.id,
       providerLabel: `${cfg.displayName} (${cfg.model})`,
       provider,
       system: SYSTEM_PROMPT,
       goal: input.goal,
-      attachments,
+      attachments: input.followUp === undefined ? attachments : undefined,
+      ...(input.followUp !== undefined ? { followUp: { text: input.followUp, attachments } } : {}),
       scope: input.scope,
       resumeRunId: input.resumeRunId,
+      workspace: this.workspaceFor(project?.workspaceDir ?? null),
       host,
       human,
       fixtures: (c) =>
@@ -680,11 +921,17 @@ export class AppService {
       appVersion: this.appVersion,
       onUpdate: (id, u) => this.push(id, u),
       // Address bar and tab strip in the browser pane follow the session.
-      onSession: (id, session) => {
+      onSession: (id, session, redactor) => {
         session.on((e) => {
           if (e.type === "tabs") this.push(id, { type: "event", event: "tabs", payload: { tabs: e.tabs } });
           else if (e.type === "navigated")
             this.push(id, { type: "event", event: "navigated", payload: { url: e.url } });
+          else if (e.type === "dialog")
+            this.notify(id, input.goal, {
+              kind: "dialog",
+              type: e.dialog.type,
+              message: redactor.text(e.dialog.message),
+            });
         });
       },
     });
@@ -694,9 +941,13 @@ export class AppService {
       projectId: input.projectId,
       providerId: cfg.id,
       session: r.session,
+      runtime: r.runtime,
       cancel: () => r.runtime.cancel(),
     });
-    this.active = state as ActiveRun;
+    this.active.set(r.run.id, state as ActiveRun);
+    // A new or continued chat is the one on screen.
+    this.shownRunId = r.run.id;
+    this.layoutViews();
     this.push(r.run.id, {
       type: "event",
       event: "run_created",
@@ -708,8 +959,10 @@ export class AppService {
       .finally(async () => {
         await r.dispose();
         await host.dispose().catch(() => undefined);
-        this.active = undefined;
+        this.active.delete(r.run.id);
+        this.layoutViews();
         this.push(r.run.id, { type: "event", event: "run_finished", payload: {} });
+        this.notify(r.run.id, input.goal, { kind: "ended", state: r.runtime.state });
       });
     return {
       runId: r.run.id,
@@ -719,30 +972,256 @@ export class AppService {
     };
   }
 
+  /**
+   * Continues an ended chat with a new message, like a follow-up prompt in Claude Code: the run reopens with its plan,
+   * discoveries and transcript (including files attached earlier), and the model gets the message and any new files.
+   */
+  async continueRun(input: {
+    runId: string;
+    providerId: string;
+    model?: string;
+    mode?: ActionMode;
+    text: string;
+    attachments?: string[];
+    mentions?: string[];
+  }) {
+    const run = await this.repos.runs.get(input.runId);
+    if (!run) throw new Error("unknown run");
+    if (this.active.has(run.id))
+      throw new Error("that chat is still running; send the message to it instead");
+    if (!run.endedAt) throw new Error("the run has not ended");
+    return this.startRun({
+      projectId: run.projectId,
+      environmentId: run.environmentId,
+      providerId: input.providerId,
+      ...(input.model ? { model: input.model } : {}),
+      ...(input.mode ? { mode: input.mode } : {}),
+      goal: run.goal,
+      resumeRunId: run.id,
+      followUp: input.text,
+      ...(input.attachments ? { attachments: input.attachments } : {}),
+      ...(input.mentions ? { mentions: input.mentions } : {}),
+    });
+  }
+
+  /**
+   * A message typed into a running chat. If the agent waits for the user (a one-time code, a question), it answers
+   * that and gives control back to the agent; otherwise the agent reads it at its next turn.
+   */
+  async sendMessage(input: { runId: string; text: string; attachments?: string[]; mentions?: string[] }) {
+    const r = this.active.get(input.runId);
+    if (!r) throw new Error("run is not active");
+    const attachments = await this.collectAttachments(
+      r.projectId,
+      input.attachments ?? [],
+      input.mentions ?? [],
+    );
+    for (const token of input.attachments ?? []) this.pendingAttachments.delete(token);
+    const waiting = r.userInput;
+    const result = await r.runtime.sendUserMessage(input.text, attachments);
+    // The runtime settled the user's turn; clear the pending resolver the UI would otherwise answer later.
+    if (result.delivered !== "queued" && waiting === r.userInput) r.userInput = null;
+    return result;
+  }
+
+  /** Changes a running chat's mode; the agent's next action is decided under it. */
+  async setRunMode(runId: string, mode: ActionMode) {
+    const r = this.active.get(runId);
+    if (!r) throw new Error("run is not active");
+    await r.runtime.setActionMode(mode);
+    return { mode };
+  }
+
+  /**
+   * Sign-in details for the agent's "credentials" request. They go to the runtime as run-only secrets (redacted
+   * everywhere, filled by ref); nothing is stored.
+   */
+  submitCredentials(runId: string, username: string, password: string) {
+    const r = this.active.get(runId);
+    if (!r) throw new Error("run is not active");
+    const resolve = r.userInput;
+    if (!resolve || r.userInputKind !== "credentials")
+      throw new Error("the agent is not asking for sign-in details");
+    r.userInput = null;
+    resolve({ completed: true, secrets: { username, password } });
+  }
+
   cancelRun(runId: string) {
-    if (this.active?.runId !== runId) throw new Error("run is not active");
-    this.active.userInput?.({ completed: false, note: "cancelled" });
-    for (const resolve of this.active.approvals.values()) resolve("reject");
-    this.active.cancel();
+    const r = this.active.get(runId);
+    if (!r) throw new Error("run is not active");
+    r.userInput?.({ completed: false, note: "cancelled" });
+    for (const resolve of r.approvals.values()) resolve("reject");
+    r.cancel();
   }
 
   decideApproval(approvalId: string, decision: ApprovalDecision) {
-    const resolve = this.active?.approvals.get(approvalId);
-    if (!resolve) throw new Error("no pending approval with that id");
-    this.active!.approvals.delete(approvalId);
+    const r = [...this.active.values()].find((x) => x.approvals.has(approvalId));
+    const resolve = r?.approvals.get(approvalId);
+    if (!r || !resolve) throw new Error("no pending approval with that id");
+    r.approvals.delete(approvalId);
     if (decision === "take_control") {
-      void this.active!.session.setController("user");
-      this.push(this.active!.runId, { type: "controller", controller: "user" });
+      void r.session.setController("user");
+      this.push(r.runId, { type: "controller", controller: "user" });
     }
     resolve(decision);
   }
 
   returnControl(runId: string, completed: boolean, note?: string) {
-    if (this.active?.runId !== runId) throw new Error("run is not active");
-    const resolve = this.active.userInput;
+    const r = this.active.get(runId);
+    if (!r) throw new Error("run is not active");
+    const resolve = r.userInput;
     if (!resolve) throw new Error("the agent is not waiting for the user");
-    this.active.userInput = null;
+    r.userInput = null;
     resolve({ completed, note });
+  }
+
+  /**
+   * `@` file search, like Claude Code's: walks the home folder (or `SQA_E2E_FILE_ROOT` in tests) breadth-first for
+   * files whose path matches the query, skipping dependency, build and system folders and hidden ones. Returns tokens
+   * and display paths only; the renderer can't name a path, so it can only attach what the search found.
+   */
+  async searchFiles(query: string) {
+    const root = process.env.SQA_E2E_FILE_ROOT || homedir();
+    const q = query.toLowerCase();
+    const results: { token: string; name: string; path: string; size: number }[] = [];
+    const queue = [root];
+    let visited = 0;
+    const deadline = Date.now() + 1500;
+    while (queue.length && results.length < 30 && visited < 4000 && Date.now() < deadline) {
+      const dir = queue.shift()!;
+      visited++;
+      const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+      for (const e of entries) {
+        if (e.name.startsWith(".")) continue;
+        const full = join(dir, e.name);
+        const rel = relative(root, full);
+        if (e.isDirectory()) {
+          if (!SKIP_DIRS.has(e.name) && !SKIP_DIRS.has(rel) && rel.split(sep).length < 8) queue.push(full);
+          continue;
+        }
+        if (!e.isFile() || !MENTIONABLE.test(e.name)) continue;
+        if (q && !rel.toLowerCase().includes(q)) continue;
+        let size = 0;
+        try {
+          size = statSync(full).size;
+        } catch {
+          continue;
+        }
+        const token = newId("file");
+        this.foundFiles.set(token, full);
+        results.push({ token, name: e.name, path: rel, size });
+        if (results.length >= 30) break;
+      }
+    }
+    // Keep the token table bounded; old searches' tokens expire.
+    while (this.foundFiles.size > 500) this.foundFiles.delete(this.foundFiles.keys().next().value!);
+    // Exact name matches first, then shorter paths.
+    const score = (r: (typeof results)[number]) =>
+      (r.name.toLowerCase().startsWith(q) ? 0 : 1) * 1000 + r.path.length;
+    return results.sort((a, b) => score(a) - score(b)).slice(0, 20);
+  }
+
+  /**
+   * The chat of a run, rebuilt from its event log and steps (all redacted): user prompts and follow-ups with their
+   * file names, the agent's messages and summaries, tool steps, and notable events, in order. Used to reopen a chat
+   * from history and to keep the conversation on screen when a follow-up continues it.
+   */
+  async chatHistory(runId: string) {
+    const detail = await this.repos.runs.detail(runId);
+    if (!detail) throw new Error("unknown run");
+    const events = await this.repos.events.list(runId);
+    type Item =
+      | {
+          kind: "message";
+          role: "user" | "assistant" | "system";
+          text: string;
+          at: number;
+          attachments?: string[];
+        }
+      | {
+          kind: "tool";
+          stepId: string;
+          seq: number;
+          tool: string;
+          target?: string;
+          status: string;
+          reason?: string;
+          error?: string;
+          durationMs?: number;
+          at: number;
+        }
+      | { kind: "event"; event: string; payload: unknown; at: number };
+    const items: Item[] = [];
+    const at = (iso: string) => Date.parse(iso.endsWith("Z") ? iso : `${iso}Z`) || 0;
+    const shown = new Set([
+      "takeover",
+      "navigation_blocked",
+      "network_blocked",
+      "result_rejected",
+      "approval_decided",
+      "loop_detected",
+      "run_failed",
+      "report_generated",
+      "run_finished",
+    ]);
+    for (const e of events) {
+      const p = (e.payload ?? {}) as { goal?: string; text?: string; files?: string[] };
+      const time = at(e.createdAt);
+      const files = p.files?.length ? { attachments: p.files } : {};
+      if (e.type === "run_started")
+        items.push({ kind: "message", role: "user", text: p.goal ?? detail.goal, at: time, ...files });
+      else if (e.type === "run_continued" || e.type === "user_message")
+        items.push({ kind: "message", role: "user", text: p.text ?? "", at: time, ...files });
+      else if (e.type === "assistant_message")
+        items.push({ kind: "message", role: "assistant", text: p.text ?? "", at: time });
+      else if (e.type === "budget_exceeded")
+        items.push({
+          kind: "message",
+          role: "system",
+          text: `Wrapping up: ${(e.payload as { reason: string }).reason}.`,
+          at: time,
+        });
+      else if (shown.has(e.type)) items.push({ kind: "event", event: e.type, payload: e.payload, at: time });
+    }
+    // Runs from before chat messages were logged still show their goal.
+    if (!items.some((i) => i.kind === "message" && i.role === "user"))
+      items.unshift({ kind: "message", role: "user", text: detail.goal, at: at(detail.startedAt) });
+    for (const st of detail.steps) {
+      const args = (st.arguments ?? {}) as { targetName?: string };
+      items.push({
+        kind: "tool",
+        stepId: st.id,
+        seq: st.seq,
+        tool: st.tool,
+        ...(args.targetName ? { target: args.targetName } : {}),
+        status: st.policyDecision === "deny" ? "denied" : st.ok === null ? "error" : st.ok ? "ok" : "error",
+        ...(st.reason ? { reason: st.reason } : {}),
+        ...(st.error ? { error: st.error } : {}),
+        ...(st.durationMs !== null ? { durationMs: st.durationMs } : {}),
+        at: at(st.createdAt),
+      });
+    }
+    // Stable sort: same-millisecond items keep event order, and events sort before the steps they caused.
+    return {
+      runId,
+      goal: detail.goal,
+      state: detail.state,
+      finished: !this.active.has(runId),
+      startedAt: at(detail.startedAt),
+      endedAt: detail.endedAt ? at(detail.endedAt) : null,
+      usage: { inputTokens: detail.inputTokens, outputTokens: detail.outputTokens, steps: detail.stepCount },
+      items: items.sort((a, b) => a.at - b.at).slice(-2000),
+    };
+  }
+
+  /** Reads a file found by `searchFiles` as an attachment. */
+  async attachFound(token: string) {
+    const path = this.foundFiles.get(token);
+    if (!path) throw new Error("that file is no longer in the search results; search again");
+    if (statSync(path).size > MAX_MENTION_FILE_BYTES)
+      throw new Error(`${basename(path)} is larger than 25 MB`);
+    const [picked] = await this.attachFiles([{ name: basename(path), data: readFileSync(path) }]);
+    return { ...picked!, path: relative(process.env.SQA_E2E_FILE_ROOT || homedir(), path) || dirname(path) };
   }
 
   async diagnostics() {
@@ -753,9 +1232,38 @@ export class AppService {
       node: process.versions.node,
       dataDir: this.dataDir,
       migrations: appliedMigrations(this.storage.raw),
-      activeRun: this.active?.runId ?? null,
+      activeRun: this.activeRunId ?? null,
+      activeRuns: this.activeRunIds,
       secretsStored: (await this.credentials.list()).length,
+      notices: this.notices,
     };
+  }
+
+  /** System notifications sent so far (newest last), for diagnostics and e2e; titles and bodies only. */
+  readonly notices: { runId: string; title: string; body: string; shown: boolean }[] = [];
+
+  /**
+   * Tells the user through the operating system when a chat needs them (approval, sign-in, a code, a question, a page
+   * dialog) or has ended, unless they are already looking at the app. Clicking it brings the app forward on that chat.
+   */
+  private notify(runId: string, chat: string, a: Attention) {
+    const notice = attentionNotice(chat, a);
+    if (!notice || !runId) return;
+    const win = this.window;
+    const looking = !win.isDestroyed() && win.isFocused() && !win.isMinimized();
+    const shown = !looking && Notification.isSupported();
+    this.notices.push({ runId, ...notice, shown });
+    if (this.notices.length > 50) this.notices.splice(0, this.notices.length - 50);
+    if (!shown) return;
+    const n = new Notification({ title: notice.title, body: notice.body });
+    n.on("click", () => {
+      if (win.isDestroyed()) return;
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
+      this.send("app:focusChat", { runId });
+    });
+    n.show();
   }
 
   private push(runId: string, update: RunUpdate) {
@@ -763,7 +1271,8 @@ export class AppService {
   }
 
   async dispose() {
-    this.active?.cancel();
+    for (const r of this.active.values()) r.cancel();
+    for (const b of this.userBrowsers.values()) b.dispose();
     this.storage.close();
   }
 }

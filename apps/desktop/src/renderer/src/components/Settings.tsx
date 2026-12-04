@@ -10,10 +10,8 @@ import {
   SegmentedControl,
   SimpleGrid,
   Stack,
-  Switch,
   Tabs,
   Text,
-  Textarea,
   TextInput,
   UnstyledButton,
   useMantineColorScheme,
@@ -28,7 +26,6 @@ import {
   IconPlugConnected,
   IconRefresh,
   IconSun,
-  IconTool,
   IconTrash,
 } from "@tabler/icons-react";
 import { useEffect, useState } from "react";
@@ -464,210 +461,6 @@ function Appearance() {
   );
 }
 
-interface DataSource {
-  id: string;
-  name: string;
-  kind: string;
-  location: string;
-  maxRows: number;
-  queries: { name: string; description: string; sql: string; params: { name: string; type: string }[] }[];
-}
-
-const OPT_IN = [
-  {
-    name: "api_request",
-    label: "HTTP API requests",
-    note: "Calls APIs on the environment's allowed hosts. Only GET is read-only; other methods follow the safety policy.",
-  },
-  {
-    name: "db_query",
-    label: "Database queries",
-    note: "Runs only the named, read-only queries you define below, on a read-only connection. The agent can't write SQL.",
-  },
-] as const;
-
-/** Per-project opt-in tools and read-only data sources. */
-function ProjectTools() {
-  const projectId = useStore((s) => s.projectId);
-  const [enabled, setEnabled] = useState<string[]>([]);
-  const [sources, setSources] = useState<DataSource[]>([]);
-  const [draft, setDraft] = useState<{
-    name: string;
-    location: string;
-    query: string;
-    sql: string;
-    params: string;
-  }>({
-    name: "",
-    location: "",
-    query: "",
-    sql: "",
-    params: "",
-  });
-
-  const load = async (id: string) => {
-    setEnabled((await call<{ enabled: string[] }>("tools:get", { projectId: id })).enabled);
-    setSources(await call<DataSource[]>("dataSources:list", { projectId: id }));
-  };
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reload only when the selected project changes.
-  useEffect(() => {
-    if (projectId) void load(projectId);
-  }, [projectId]);
-
-  if (!projectId)
-    return (
-      <Text size="sm" c="var(--app-text-3)">
-        Create a project first.
-      </Text>
-    );
-
-  const toggle = async (name: string, on: boolean) => {
-    // Turning on database queries also lets the agent list them.
-    const names = name === "db_query" ? ["db_query", "db_list_queries"] : [name];
-    const next = on ? [...new Set([...enabled, ...names])] : enabled.filter((n) => !names.includes(n));
-    const r = await call<{ enabled: string[] }>("tools:set", {
-      projectId,
-      enabled: next as never,
-      disabled: [],
-    });
-    setEnabled(r.enabled);
-  };
-
-  const save = async () => {
-    try {
-      const params = draft.params
-        .split(",")
-        .map((p) => p.trim())
-        .filter(Boolean)
-        .map((p) => {
-          const [name, type = "string"] = p.split(":").map((x) => x.trim());
-          return { name: name!, type: type as "string" | "number" };
-        });
-      await call("dataSources:save", {
-        projectId,
-        name: draft.name,
-        kind: "sqlite",
-        location: draft.location,
-        maxRows: 200,
-        queries: [{ name: draft.query, description: "", sql: draft.sql, params }],
-      });
-      notifications.show({ title: "Data source saved", message: draft.name, color: "teal" });
-      setDraft({ name: "", location: "", query: "", sql: "", params: "" });
-      await load(projectId);
-    } catch (e) {
-      notifications.show({ title: "Could not save", message: errText(e), color: "red" });
-    }
-  };
-
-  return (
-    <Stack gap="md">
-      <Text size="xs" c="var(--app-text-3)">
-        These tools are off by default for every project. They apply to the selected project only.
-      </Text>
-      {OPT_IN.map((t) => (
-        <Card key={t.name} withBorder padding="sm" radius="md">
-          <Group justify="space-between" wrap="nowrap" align="flex-start">
-            <div>
-              <Text size="sm" fw={600}>
-                {t.label}
-              </Text>
-              <Text size="xs" c="var(--app-text-3)">
-                {t.note}
-              </Text>
-            </div>
-            <Switch
-              aria-label={t.label}
-              checked={enabled.includes(t.name)}
-              onChange={(e) => toggle(t.name, e.currentTarget.checked)}
-            />
-          </Group>
-        </Card>
-      ))}
-      <div>
-        <div className="eyebrow" style={{ marginBottom: 8 }}>
-          Read-only data sources (SQLite)
-        </div>
-        <Stack gap={6}>
-          {sources.map((s) => (
-            <Card key={s.id} withBorder padding="xs" radius="md">
-              <Group justify="space-between" wrap="nowrap">
-                <div style={{ minWidth: 0 }}>
-                  <Text size="sm" fw={600}>
-                    {s.name}
-                  </Text>
-                  <Text size="xs" c="var(--app-text-3)" truncate>
-                    {s.queries.map((q) => q.name).join(", ")} · {s.location}
-                  </Text>
-                </div>
-                <Button
-                  size="compact-xs"
-                  variant="subtle"
-                  color="red"
-                  onClick={async () => {
-                    await call("dataSources:remove", { id: s.id });
-                    await load(projectId);
-                  }}
-                >
-                  Remove
-                </Button>
-              </Group>
-            </Card>
-          ))}
-        </Stack>
-        <Card withBorder radius="md" padding="sm" mt="xs">
-          <Stack gap="xs">
-            <Group grow>
-              <TextInput
-                label="Source name"
-                value={draft.name}
-                onChange={(e) => setDraft({ ...draft, name: e.currentTarget.value })}
-              />
-              <TextInput
-                label="SQLite file"
-                placeholder="/path/to/app.db"
-                value={draft.location}
-                onChange={(e) => setDraft({ ...draft, location: e.currentTarget.value })}
-              />
-            </Group>
-            <Group grow>
-              <TextInput
-                label="Query name"
-                placeholder="orders_by_status"
-                value={draft.query}
-                onChange={(e) => setDraft({ ...draft, query: e.currentTarget.value })}
-              />
-              <TextInput
-                label="Parameters"
-                placeholder="status:string, limit:number"
-                value={draft.params}
-                onChange={(e) => setDraft({ ...draft, params: e.currentTarget.value })}
-              />
-            </Group>
-            <Textarea
-              label="SELECT statement"
-              description="One SELECT. Use :name for parameters. Runs on a read-only connection."
-              autosize
-              minRows={2}
-              styles={{ input: { fontFamily: "var(--mantine-font-family-monospace)", fontSize: 12 } }}
-              value={draft.sql}
-              onChange={(e) => setDraft({ ...draft, sql: e.currentTarget.value })}
-            />
-            <Group justify="flex-end">
-              <Button
-                size="xs"
-                onClick={save}
-                disabled={!draft.name || !draft.location || !draft.query || !draft.sql}
-              >
-                Save data source
-              </Button>
-            </Group>
-          </Stack>
-        </Card>
-      </div>
-    </Stack>
-  );
-}
-
 /** Model providers and appearance. API keys go to the encrypted credential store and are never shown again. */
 export function Settings({ opened, onClose }: { opened: boolean; onClose: () => void }) {
   return (
@@ -675,19 +468,14 @@ export function Settings({ opened, onClose }: { opened: boolean; onClose: () => 
       <Tabs
         defaultValue="providers"
         orientation="vertical"
-        variant="pills"
-        // indigo.7 keeps white labels at 4.5:1 in both themes (the dark theme's primary shade is lighter).
-        color="indigo.7"
-        styles={{ panel: { paddingLeft: 20 } }}
+        variant="unstyled"
+        classNames={{ list: "settings-nav", tab: "settings-tab", panel: "settings-panel" }}
       >
-        <Tabs.List w={150}>
-          <Tabs.Tab value="providers" leftSection={<IconCpu size={15} />}>
+        <Tabs.List>
+          <Tabs.Tab value="providers" leftSection={<IconCpu size={16} stroke={1.8} />}>
             Models
           </Tabs.Tab>
-          <Tabs.Tab value="tools" leftSection={<IconTool size={15} />}>
-            Project tools
-          </Tabs.Tab>
-          <Tabs.Tab value="appearance" leftSection={<IconPalette size={15} />}>
+          <Tabs.Tab value="appearance" leftSection={<IconPalette size={16} stroke={1.8} />}>
             Appearance
           </Tabs.Tab>
         </Tabs.List>
@@ -695,9 +483,6 @@ export function Settings({ opened, onClose }: { opened: boolean; onClose: () => 
           <ErrorBoundary label="Models">
             <Providers />
           </ErrorBoundary>
-        </Tabs.Panel>
-        <Tabs.Panel value="tools">
-          <ProjectTools />
         </Tabs.Panel>
         <Tabs.Panel value="appearance">
           <Appearance />

@@ -3,6 +3,7 @@ import { newId, sha256 } from "@sqa/shared";
 import { type AnyTool, defineTool } from "@sqa/tool-registry";
 import { z } from "zod";
 import type { ToolContext } from "../context";
+import { ReportTitle, recordTitle, refuseUnfinished } from "./testing";
 
 function base(name: string, description: string, category: "evidence" | "file" | "control" | "knowledge") {
   return {
@@ -514,18 +515,28 @@ export const controlTools: AnyTool<ToolContext>[] = [
   defineTool({
     ...base(
       "control_request_user_input",
-      "Pause and ask the user to do something only a human can do (one-time code, CAPTCHA, manual login, a question). The user can take control of the browser. Secrets the user types are never shown to you.",
+      'Pause and ask the user to do something only a human can do (one-time code, CAPTCHA, manual login, a question). The user can take control of the browser. Secrets the user types are never shown to you. Use kind "credentials" when a sign-in is needed and no stored secret exists: the user enters a username and password in the app, and the result gives secretRefs to fill.',
       "control",
     ),
     input: z
       .object({
-        kind: z.enum(["otp", "manual_login", "captcha", "file_selection", "question", "other"]),
+        kind: z.enum([
+          "otp",
+          "credentials",
+          "manual_login",
+          "captcha",
+          "file_selection",
+          "question",
+          "other",
+        ]),
         prompt: z.string().min(3).max(1000),
       })
       .strict(),
     output: z.object({
       completed: z.boolean(),
       note: z.string().optional(),
+      /** A one-time code the user sent in chat instead of typing it, to fill by reference. */
+      secretRef: z.string().optional(),
       observation: z.unknown().optional(),
     }),
     risk: "none",
@@ -545,6 +556,7 @@ export const controlTools: AnyTool<ToolContext>[] = [
       return {
         completed: r.completed,
         note: r.note ? ctx.redactor.text(r.note) : undefined,
+        ...(r.secretRef ? { secretRef: r.secretRef } : {}),
         observation: await observe(ctx),
       };
     },
@@ -567,12 +579,14 @@ export const controlTools: AnyTool<ToolContext>[] = [
       "End the run. Call test_finish first. The application reconciles coverage and writes the reports.",
       "control",
     ),
-    input: z.object({ summary: z.string().min(3).max(4000) }).strict(),
+    input: z.object({ summary: z.string().min(3).max(4000), title: ReportTitle.optional() }).strict(),
     output: z.object({ ok: z.literal(true) }),
     risk: "none",
     approval: "never",
     mutating: false,
-    handler: async ({ summary }: { summary: string }, ctx) => {
+    handler: async ({ summary, title }: { summary: string; title?: string }, ctx) => {
+      refuseUnfinished(ctx);
+      await recordTitle(ctx, title);
       ctx.completeRequested = { summary: ctx.redactor.text(summary) };
       return { ok: true as const };
     },

@@ -27,6 +27,9 @@ electronFuses:
   enableEmbeddedAsarIntegrityValidation: true
   onlyLoadAppFromAsar: true
 mac:
+  # Dictation records from the microphone; macOS asks the user once and shows this reason.
+  extendInfo:
+    NSMicrophoneUsageDescription: SQA Agent Desktop uses the microphone only while you dictate a message.
   category: public.app-category.developer-tools
   target: [dmg, zip]
   # Needed for notarisation; enable together with a real signing identity.

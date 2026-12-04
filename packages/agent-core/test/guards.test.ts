@@ -45,3 +45,15 @@ describe("state machine", () => {
     expect(() => m.to("EXECUTING")).toThrow();
   });
 });
+
+describe("one-time codes typed in chat", () => {
+  it("takes a bare code or the single 4–8 digit number in a sentence, and nothing ambiguous", async () => {
+    const { codeInMessage } = await import("../src");
+    expect(codeInMessage("482913")).toBe("482913");
+    expect(codeInMessage(" AB-1234 ")).toBe("AB-1234");
+    expect(codeInMessage("the code is 482913, thanks")).toBe("482913");
+    expect(codeInMessage("use 1234 or 5678")).toBeUndefined();
+    expect(codeInMessage("I can't get the code")).toBeUndefined();
+    expect(codeInMessage("hello")).toBeUndefined();
+  });
+});

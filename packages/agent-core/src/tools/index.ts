@@ -10,6 +10,11 @@ export { AssertionCheck } from "./testing";
 
 import { apiTools } from "./api";
 import { checkTools } from "./checks";
+import { systemTools } from "./system";
+import { webTools } from "./web";
+
+export { insideWorkspace, runCommand } from "./system";
+export { htmlToText, parseSearchResults } from "./web";
 
 export function createDefaultRegistry() {
   return new ToolRegistry<ToolContext>().registerAll([
@@ -21,5 +26,7 @@ export function createDefaultRegistry() {
     ...knowledgeTools,
     ...checkTools,
     ...apiTools,
+    ...webTools,
+    ...systemTools,
   ]);
 }

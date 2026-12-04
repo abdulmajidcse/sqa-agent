@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   appliedMigrations,
   createRepositories,
+  DEFAULT_PROJECT_ID,
   EncryptedFileCredentialStore,
   openStorage,
   type Storage,
@@ -137,6 +138,16 @@ describe("storage", () => {
     expect((await repos.projects.list()).map((p) => p.name)).toEqual(["B"]);
     expect(await repos.events.list(b.run.id)).toHaveLength(1);
     expect(await repos.memory.list(b.project.id)).toHaveLength(1);
+  });
+
+  it("keeps one hidden no-project space that lists leave out", async () => {
+    const repos = createRepositories(storage.db);
+    await repos.projects.ensureDefault();
+    await repos.projects.ensureDefault();
+    expect((await repos.projects.get(DEFAULT_PROJECT_ID))?.name).toBe("No project");
+    expect(await repos.projects.browserProfile(DEFAULT_PROJECT_ID)).toBeDefined();
+    const mine = await repos.projects.create({ name: "Mine" });
+    expect((await repos.projects.list()).map((p) => p.id)).toEqual([mine.id]);
   });
 
   it("never writes provider secrets to SQLite", async () => {

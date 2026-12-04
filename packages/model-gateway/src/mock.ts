@@ -11,6 +11,7 @@ import type {
   ToolResult,
 } from "@sqa/shared";
 import { DEFAULT_CAPABILITIES } from "./config";
+import { FOLLOW_UP_PREFIX, MID_RUN_PREFIX } from "./prompt";
 
 /**
  * Deterministic mock agent. It uses the same normalized protocol as real providers and reasons only from what the
@@ -22,6 +23,11 @@ import { DEFAULT_CAPABILITIES } from "./config";
  * - other goals: sign in if a login form is in the way, find navigation links whose text matches goal keywords,
  *   inspect list and detail pages, try a state-changing action on a detail page, a creation form with an
  *   empty-submit negative case and an upload, and any download link.
+ *
+ * - a follow-up message in the same chat: a short case for it in a new tab, citing files attached earlier in the chat.
+ * - a general chat (no target site): runs a command the message quotes in backticks, searches the web when asked to
+ *   search or look something up, then answers in plain text, which ends the turn.
+ * - a message sent while working is acknowledged; a one-time code sent in chat is filled by its secretRef.
  *
  * It decides the next step by replaying the conversation into a small state object each turn, so it is a pure
  * function of the request (no hidden memory), which is what makes it suitable for tests and run recovery.
@@ -189,6 +195,7 @@ function loginScenario(): { key: string; step: Step }[] {
         ),
       ],
     },
+    credentialsStep("mk"),
     {
       key: "discover",
       step: (s) => {
@@ -522,6 +529,19 @@ function loginScenario(): { key: string; step: Step }[] {
       },
     },
     {
+      // The user sent the code in chat: the runtime holds it as a secret the mock fills by reference.
+      key: "valid-otp-chat",
+      step: (s) => {
+        const ref = out<{ secretRef?: string }>(s, "mk-otp-ask")?.secretRef;
+        const cf = codeForm(obsAfter(s, "mk-otp-ask"));
+        if (!ref || !cf) return null;
+        return [
+          call("mk-otp-fill", "browser_fill", { elementId: cf.field.id, secretRef: ref }, "Enter the code"),
+          call("mk-otp-submit", "browser_click", { elementId: cf.submit.id }, "Submit the code"),
+        ];
+      },
+    },
+    {
       key: "valid-verify",
       step: (s) => {
         const obs = s.lastObservation;
@@ -740,9 +760,31 @@ function loginScenario(): { key: string; step: Step }[] {
   ];
 }
 
+/**
+ * Asks the user for sign-in details when a login form is on the page and the run has no stored secrets for it. The
+ * answer becomes the secretRefs "username" and "password" in the run state.
+ */
+function credentialsStep(prefix: string): { key: string; step: Step } {
+  return {
+    key: `${prefix}-credentials`,
+    step: (s, req) => {
+      if (req.context.secretRefs.includes("password") || !loginForm(s.lastObservation)) return null;
+      return [
+        call(
+          `${prefix}-credentials`,
+          "control_request_user_input",
+          { kind: "credentials", prompt: "Sign-in details are needed for this site. Enter a test account." },
+          "Ask for a test account",
+        ),
+      ];
+    },
+  };
+}
+
 /** Steps shared by non-login goals: sign in when blocked by a login form. */
 function signInSteps(prefix: string): { key: string; step: Step }[] {
   return [
+    credentialsStep(prefix),
     {
       key: `${prefix}-login`,
       step: (s) => {
@@ -1779,8 +1821,190 @@ function mutationNote(request: AgentRequest) {
   return m?.role === "user" ? m.content : "";
 }
 
+/** Follow-ups in the same chat, numbered from 1; the newest one decides what to do once the original goal is done. */
+function followUps(request: AgentRequest) {
+  return request.messages.flatMap((m, i) =>
+    m.role === "user" && m.content.startsWith(FOLLOW_UP_PREFIX) ? [{ index: i, text: m.content }] : [],
+  );
+}
+
+/** Names of files attached anywhere in the chat so far. */
+function attachedNames(request: AgentRequest) {
+  return request.messages.flatMap((m) => (m.role === "user" ? (m.attachments ?? []).map((a) => a.name) : []));
+}
+
+/**
+ * A follow-up: one case for the new request, run in a new tab so the original page stays open, then finish again.
+ * Ids carry the follow-up number, so each follow-up runs its own steps once.
+ */
+function followUpScenario(n: number, text: string, request: AgentRequest): { key: string; step: Step }[] {
+  const id = (k: string) => `mk-fu${n}-${k}`;
+  const ask = text.slice(FOLLOW_UP_PREFIX.length).trim().split("\n")[0]!.slice(0, 150);
+  const files = attachedNames(request);
+  const caseId = (s: Replay) => s.created.get(`mk-case-fu${n}`);
+  return [
+    {
+      key: id("plan"),
+      step: () => [
+        call(`mk-suite-fu${n}`, "test_create_suite", { title: `Follow-up ${n}` }, "Group the follow-up"),
+      ],
+    },
+    {
+      key: id("case"),
+      step: (s) => [
+        call(
+          `mk-case-fu${n}`,
+          "test_create_case",
+          {
+            suiteId: s.created.get(`mk-suite-fu${n}`),
+            title: `Follow-up: ${ask}`.slice(0, 200),
+            objective: files.length
+              ? `${ask} — using the files attached in this chat: ${files.join(", ")}`.slice(0, 2000)
+              : ask.padEnd(3, "."),
+            expected: "The start page loads in a new tab",
+          },
+          "Plan the follow-up",
+        ),
+      ],
+    },
+    {
+      key: id("run"),
+      step: (s, req) => {
+        if (!caseId(s)) return null;
+        return [
+          call(id("start"), "test_update_case", { caseId: caseId(s)!, state: "running" }, "Start"),
+          call(id("tab"), "browser_new_tab", { url: req.context.targetUrl }, "Open the target in a new tab"),
+        ];
+      },
+    },
+    {
+      key: id("verify"),
+      step: (s) => {
+        const obs = obsAfter(s, id("tab"));
+        if (!caseId(s) || !obs) return null;
+        return [
+          call(id("shot"), "evidence_capture", { title: "Follow-up page" }, "Evidence"),
+          call(
+            id("assert"),
+            "test_record_assertion",
+            {
+              caseId: caseId(s)!,
+              description: "The page opened in the new tab",
+              check: { type: "url_contains", value: new URL(obs.url).host },
+            },
+            "Verify",
+          ),
+        ];
+      },
+    },
+    {
+      key: id("result"),
+      step: (s) => {
+        if (!caseId(s) || !s.results.has(id("assert"))) return null;
+        return [resultFrom(s, id("assert"), caseId(s)!, id("result"), "The page did not open")];
+      },
+    },
+    {
+      key: id("finish"),
+      step: () => [call(id("finish"), "test_finish", { summary: `Follow-up ${n} handled.` }, "Done")],
+    },
+    {
+      key: id("complete"),
+      step: () => [
+        call(
+          id("complete"),
+          "control_complete",
+          {
+            summary: `Follow-up ${n}: ${ask}${files.length ? ` (files from this chat: ${files.join(", ")})` : ""}.`,
+          },
+          "Done",
+        ),
+      ],
+    },
+  ];
+}
+
+function runSteps(steps: { key: string; step: Step }[], s: Replay, request: AgentRequest, text?: string) {
+  for (const { step } of steps) {
+    const calls = step(s, request);
+    if (calls === null || calls === "done") continue;
+    // Drop calls that already ran; if all ran, the step is done.
+    const pending = calls.filter((c) => !s.results.has(c.id));
+    if (pending.length === 0) continue;
+    // Calls that reference ids not created yet (missing caseId) mean an earlier step failed; skip ahead.
+    if (
+      pending.some((c) =>
+        Object.values((c.arguments ?? {}) as Record<string, unknown>).some(
+          (v) => v === undefined || v === null,
+        ),
+      )
+    )
+      continue;
+    return { type: "tool_calls" as const, text, calls: pending, usage: { inputTokens: 0, outputTokens: 0 } };
+  }
+  return undefined;
+}
+
+/** A message the user sent while the mock was working, if it is the newest message: acknowledged in text. */
+function midRunNote(request: AgentRequest) {
+  const last = request.messages.at(-1);
+  if (last?.role !== "user" || !last.content.startsWith(MID_RUN_PREFIX)) return undefined;
+  return `Noted your message: ${last.content.slice(MID_RUN_PREFIX.length).trim().split("\n")[0]!.slice(0, 200)}`;
+}
+
+/**
+ * A general chat turn: optional command (quoted in backticks), optional web search, then a text answer built from
+ * what the tools returned. Keyed by the follow-up number so each message in the chat gets its own steps.
+ */
+function chatTurn(n: number, text: string, request: AgentRequest, s: Replay): AgentResponse {
+  const id = (k: string) => `mk-chat${n}-${k}`;
+  const command = text.match(/`([^`]+)`/)?.[1];
+  const tools = new Set(request.tools.map((t) => t.name));
+  if (command && tools.has("system_run_command") && !s.results.has(id("cmd")))
+    return {
+      type: "tool_calls",
+      text: "Running the command.",
+      calls: [call(id("cmd"), "system_run_command", { command }, "Run what the user asked")],
+    };
+  const query = text.match(/\b(?:search(?: the web)?(?: for)?|look up)\s+(.+?)(?:[.?!]|$)/i)?.[1];
+  if (query && tools.has("web_search") && !s.results.has(id("search")))
+    return {
+      type: "tool_calls",
+      calls: [call(id("search"), "web_search", { query }, "Search the web")],
+    };
+  const parts: string[] = [];
+  const cmd = s.results.get(id("cmd"));
+  if (cmd)
+    parts.push(
+      cmd.ok
+        ? `The command exited with ${(cmd.output as { exitCode: number | null }).exitCode}. Output:\n\n\`\`\`\n${(cmd.output as { output: string }).output.trim()}\n\`\`\``
+        : `The command did not run: ${cmd.error}`,
+    );
+  const found = s.results.get(id("search"));
+  if (found) {
+    const results = found.ok ? (found.output as { results: { title: string; url: string }[] }).results : [];
+    parts.push(
+      results.length
+        ? `Top results:\n${results.map((r) => `- [${r.title}](${r.url})`).join("\n")}`
+        : `The search found nothing${found.ok ? "" : `: ${found.error}`}.`,
+    );
+  }
+  if (!parts.length) parts.push(`You said: ${text.split("\n")[0]!.slice(0, 200)}`);
+  return { type: "assistant_message", text: parts.join("\n\n"), usage: { inputTokens: 0, outputTokens: 0 } };
+}
+
 function decide(request: AgentRequest): AgentResponse {
   const s = replay(request);
+  const fu = followUps(request);
+  const latest = fu.at(-1);
+  if (request.context.targetUrl === "about:blank") {
+    const text = latest ? latest.text.slice(FOLLOW_UP_PREFIX.length).trim() : request.context.goal;
+    return chatTurn(fu.length, text, request, s);
+  }
+  if (latest) {
+    const r = runSteps(followUpScenario(fu.length, latest.text, request), s, request, midRunNote(request));
+    return r ?? { type: "completion", summary: "done" };
+  }
   const goal = request.context.goal;
   const scenario = /\b(log ?in|sign ?in|login|authentication)\b/i.test(goal)
     ? loginScenario()
@@ -1825,28 +2049,13 @@ function decide(request: AgentRequest): AgentResponse {
     if (!res.ok && /^interrupted:/.test(res.error ?? "") && !/may or may not/.test(mutationNote(request)))
       s.results.delete(id);
 
-  for (const { step } of scenario) {
-    const calls = step(s, request);
-    if (calls === null || calls === "done") continue;
-    // Drop calls that already ran; if all ran, the step is done.
-    const pending = calls.filter((c) => !s.results.has(c.id));
-    if (pending.length === 0) continue;
-    // Calls that reference ids not created yet (missing caseId) mean an earlier step failed; skip ahead.
-    if (
-      pending.some((c) =>
-        Object.values((c.arguments ?? {}) as Record<string, unknown>).some(
-          (v) => v === undefined || v === null,
-        ),
-      )
-    )
-      continue;
-    return {
-      type: "tool_calls",
-      text: s.turn === 0 ? `Starting: ${request.context.goal}` : undefined,
-      calls: pending,
-      usage: { inputTokens: 0, outputTokens: 0 },
-    };
-  }
+  const r = runSteps(
+    scenario,
+    s,
+    request,
+    midRunNote(request) ?? (s.turn === 0 ? `Starting: ${request.context.goal}` : undefined),
+  );
+  if (r) return r;
   return {
     type: "tool_calls",
     calls: [call("mk-finish", "test_finish", { summary: "No further steps." }, "Done")],

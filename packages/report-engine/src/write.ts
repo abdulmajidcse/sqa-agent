@@ -1,5 +1,5 @@
 import { mkdirSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { join } from "node:path";
 import { sha256 } from "@sqa/shared";
 import { buildReportModel, type ReportInput, verifyModelTotals } from "./model";
 import { renderHtml, renderJson, renderJunit } from "./render";
@@ -11,17 +11,16 @@ export interface WrittenReports {
 }
 
 /** Writes all report formats from one model and refuses to write if totals do not reconcile with cases. */
-export function writeReports(input: ReportInput, reportDir: string, evidenceDir: string): WrittenReports {
+export function writeReports(input: ReportInput, reportDir: string): WrittenReports {
   const model = buildReportModel(input);
   const problems = verifyModelTotals(model);
   if (problems.length) throw new Error(`report totals do not reconcile: ${problems.join("; ")}`);
   mkdirSync(reportDir, { recursive: true });
-  const rel = relative(reportDir, evidenceDir);
   const outputs = [
     {
       format: "html" as const,
       name: "report.html",
-      body: renderHtml(model, (p) => `${rel}/${p}`.replaceAll("\\", "/")),
+      body: renderHtml(model),
     },
     { format: "json" as const, name: "report.json", body: renderJson(model) },
     { format: "junit" as const, name: "junit.xml", body: renderJunit(model) },

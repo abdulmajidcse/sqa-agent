@@ -62,6 +62,8 @@ export interface ReportModel {
   run: {
     id: string;
     goal: string;
+    /** Report title the agent gave when it finished (what was tested), if any. */
+    title: string | null;
     state: string;
     complete: boolean;
     completionNote: string;
@@ -69,7 +71,6 @@ export interface ReportModel {
     endedAt: string | null;
     durationMs: number | null;
     stepCount: number;
-    tokens: { input: number; output: number };
     summary: string | null;
   };
   target: {
@@ -80,7 +81,6 @@ export interface ReportModel {
     effectiveKind: string;
     allowedDomains: string[];
   };
-  provider: { label: string };
   scope: string;
   safety: {
     productionMode: boolean;
@@ -124,6 +124,8 @@ export function describeActionPolicy(mode: string, productionMode: boolean): str
       return "Read-only (chosen by the user): changes, uploads and deletions were not executed; unapproved non-GET requests were blocked.";
     case "ask":
       return "Ask first (chosen by the user): every change, upload, download and deletion needed approval; unapproved non-GET requests were blocked.";
+    case "autonomous":
+      return "Autonomous (chosen by the user): every action within the allowed domains ran without approval.";
     case "full":
       return "Full access (chosen by the user): changes ran without approval; destructive actions still needed approval.";
     default:
@@ -267,6 +269,12 @@ export function buildReportModel(input: ReportInput, now = new Date()): ReportMo
     run: {
       id: input.run.id,
       goal: input.run.goal,
+      title:
+        input.events
+          .filter((e) => e.type === "report_title")
+          .map((e) => String((e.payload as { title?: string }).title ?? ""))
+          .filter(Boolean)
+          .at(-1) ?? null,
       state: input.run.state,
       complete,
       completionNote,
@@ -274,7 +282,6 @@ export function buildReportModel(input: ReportInput, now = new Date()): ReportMo
       endedAt: input.run.endedAt,
       durationMs: end ? end - start : null,
       stepCount: input.run.stepCount,
-      tokens: { input: input.run.inputTokens, output: input.run.outputTokens },
       summary: input.run.summary,
     },
     target: {
@@ -285,7 +292,6 @@ export function buildReportModel(input: ReportInput, now = new Date()): ReportMo
       effectiveKind: input.run.effectiveEnvironmentKind,
       allowedDomains: input.environment.allowedDomains,
     },
-    provider: { label: input.run.providerLabel },
     scope: input.run.scope,
     safety: {
       productionMode,
@@ -347,6 +353,8 @@ function describeStep(s: TestStepRow): string {
   switch (s.tool) {
     case "browser_open":
       return `Open ${args.url as string}`;
+    case "browser_new_tab":
+      return args.url ? `Open ${args.url as string} in a new tab` : "Open a new tab";
     case "browser_fill":
       return `Fill "${target}" with ${args.value === "[REDACTED]" || args.secretRef ? "a stored secret" : JSON.stringify(args.value)}`;
     case "browser_click":

@@ -10,18 +10,31 @@ export interface Budgets {
   maxRunMs: number;
   modelTimeoutMs: number;
   maxProviderRetries: number;
+  /** A tool call that takes longer fails, so a hung page or capture cannot stall the run. Not for human waits. */
+  toolTimeoutMs: number;
+  /** Model turns the agent gets after a limit is reached to record results and finish with a summary. */
+  wrapUpTurns: number;
+  /** History beyond the first message is compacted into a summary when it grows past this many characters. */
+  compactAtChars: number;
 }
 
+/**
+ * Limits are generous: a full QA pass can take hundreds of steps, and history compaction keeps each turn's input
+ * bounded. Reaching one does not cut the run off; the agent gets a few turns to wrap up and report.
+ */
 export const DEFAULT_BUDGETS: Budgets = {
-  maxSteps: 250,
-  maxModelTurns: 150,
-  maxInputTokens: 4_000_000,
-  maxOutputTokens: 200_000,
+  maxSteps: 1000,
+  maxModelTurns: 800,
+  maxInputTokens: 60_000_000,
+  maxOutputTokens: 2_000_000,
   maxConsecutiveFailures: 6,
   maxIdenticalActions: 3,
-  maxRunMs: 45 * 60_000,
-  modelTimeoutMs: 180_000,
-  maxProviderRetries: 2,
+  maxRunMs: 4 * 60 * 60_000,
+  modelTimeoutMs: 300_000,
+  maxProviderRetries: 5,
+  toolTimeoutMs: 120_000,
+  wrapUpTurns: 6,
+  compactAtChars: 320_000,
 };
 
 /** Key identifying "the same action on the same page": tool + arguments + URL. */

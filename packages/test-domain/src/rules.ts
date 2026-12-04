@@ -27,7 +27,6 @@ export type RuleCheck = { ok: true } | { ok: false; violations: string[] };
 export function checkResolution(input: ResolutionInput, facts: CaseFacts): RuleCheck {
   const v: string[] = [];
   const blank = (s?: string) => !s || s.trim().length === 0;
-  const failedDeps = facts.dependencyStatuses.filter((d) => d.status !== "PASS");
 
   switch (input.status) {
     case "PASS": {
@@ -36,10 +35,8 @@ export function checkResolution(input: ResolutionInput, facts: CaseFacts): RuleC
       const deterministic = facts.assertions.filter((a) => a.method === "deterministic");
       if (deterministic.length === 0) v.push("PASS requires at least one deterministic assertion");
       if (facts.assertions.some((a) => !a.passed)) v.push("PASS is not allowed while an assertion failed");
-      if (failedDeps.length > 0)
-        v.push(
-          `PASS requires passing dependencies; not passed: ${failedDeps.map((d) => d.caseId).join(", ")}`,
-        );
+      // A dependency orders the work; it does not veto a case whose own steps and assertions passed. A human tester
+      // who reaches the state another way still checks the case. The plan notes the dependency on the result.
       break;
     }
     case "FAIL":

@@ -9,6 +9,8 @@ export const projects = sqliteTable("projects", {
   name: text("name").notNull(),
   description: text("description").notNull().default(""),
   defaultScope: text("default_scope"),
+  /** Folder the agent's commands and file tools work in; null means the user's home folder. */
+  workspaceDir: text("workspace_dir"),
   createdAt: createdAt(),
   archivedAt: text("archived_at"),
 });

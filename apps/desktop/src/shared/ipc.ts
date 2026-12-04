@@ -4,6 +4,7 @@ import { type InvokeChannel, MAX_ATTACHMENTS, MAX_GOAL_LENGTH } from "./channels
 
 /** Base64 of the largest file a paste or drop may carry (30 MB, the document limit). */
 const MAX_ATTACHMENT_BASE64 = Math.ceil((30 * 1024 * 1024) / 3) * 4;
+const MAX_VOICE_BASE64 = Math.ceil((24 * 1024 * 1024) / 3) * 4;
 
 export * from "./channels";
 
@@ -36,6 +37,9 @@ export const invokeSchemas = {
   /** Deletes the project, its runs, evidence, reports, baselines and the secrets its environments reference. */
   "projects:remove": z.object({ projectId: Id }).strict(),
   "projects:environments": z.object({ projectId: Id }).strict(),
+  "projects:workspace": z.object({ projectId: Id }).strict(),
+  /** Opens a folder dialog in main; the renderer never names a path. `clear` goes back to the home folder. */
+  "projects:pickWorkspace": z.object({ projectId: Id, clear: z.boolean().optional() }).strict(),
   "environments:add": z
     .object({
       projectId: Id,
@@ -170,8 +174,11 @@ export const invokeSchemas = {
   "runs:start": z
     .object({
       projectId: Id,
-      environmentId: Id,
+      /** Omitted: main uses the project's environment, pointed at the URL in the goal or the open browser tab. */
+      environmentId: Id.optional(),
       providerId: Id,
+      /** Mode chosen in the composer; overrides the environment's saved action mode for this run. */
+      mode: ActionMode.optional(),
       /** Model chosen in the composer; overrides the provider's saved model for this run only. */
       model: z.string().min(1).max(200).optional(),
       goal: z.string().min(3).max(MAX_GOAL_LENGTH),
@@ -204,6 +211,24 @@ export const invokeSchemas = {
     })
     .strict(),
   "attachments:discard": z.object({ token: Id }).strict(),
+  /** Saved providers that can turn speech into text, for the composer's dictation menu. */
+  "voice:providers": z.object({}).strict(),
+  /** A dictated recording (base64) to transcribe with a saved provider. The audio is not stored. */
+  "voice:transcribe": z
+    .object({
+      providerId: Id,
+      mimeType: z.string().min(1).max(100),
+      data: z
+        .string()
+        .min(1)
+        .max(MAX_VOICE_BASE64)
+        .regex(/^[A-Za-z0-9+/]*={0,2}$/),
+      language: z
+        .string()
+        .regex(/^[a-z]{2}$/)
+        .optional(),
+    })
+    .strict(),
   "runs:cancel": z.object({ runId: Id }).strict(),
   "runs:list": z.object({ projectId: Id }).strict(),
   "runs:detail": z.object({ runId: Id }).strict(),
@@ -212,6 +237,54 @@ export const invokeSchemas = {
     .object({ runId: Id, providerId: Id, model: z.string().min(1).max(200).optional() })
     .strict(),
   "runs:discard": z.object({ runId: Id }).strict(),
+  /** A follow-up prompt in an ended chat: the run continues with its history and the new message. */
+  "runs:continue": z
+    .object({
+      runId: Id,
+      providerId: Id,
+      model: z.string().min(1).max(200).optional(),
+      mode: ActionMode.optional(),
+      text: z.string().min(1).max(MAX_GOAL_LENGTH),
+      attachments: z.array(Id).max(MAX_ATTACHMENTS).optional(),
+      mentions: z.array(Id).max(MAX_ATTACHMENTS).optional(),
+    })
+    .strict(),
+  /** A message typed into a running chat (an answer, a one-time code, or extra instructions). */
+  "runs:message": z
+    .object({
+      runId: Id,
+      text: z.string().min(1).max(MAX_GOAL_LENGTH),
+      attachments: z.array(Id).max(MAX_ATTACHMENTS).optional(),
+      mentions: z.array(Id).max(MAX_ATTACHMENTS).optional(),
+    })
+    .strict(),
+  /** Changes a running chat's mode; takes effect on the agent's next action. */
+  "runs:mode": z.object({ runId: Id, mode: ActionMode }).strict(),
+  /** Sign-in details the agent asked for. They become run-only secrets; the model only sees their refs. */
+  "control:credentials": z
+    .object({
+      runId: Id,
+      username: z.string().min(1).max(500),
+      password: z.string().min(1).max(1000),
+    })
+    .strict(),
+  /** The user's own browsing when no run is on screen (or in the shown chat's browser when it has ended). */
+  "browser:navigate": z.object({ projectId: Id, address: z.string().min(1).max(4000) }).strict(),
+  "browser:newTab": z.object({ projectId: Id, address: z.string().max(4000).optional() }).strict(),
+  "browser:switchTab": z.object({ projectId: Id, tabId: Id }).strict(),
+  "browser:closeTab": z.object({ projectId: Id, tabId: Id }).strict(),
+  "browser:history": z
+    .object({ projectId: Id, action: z.enum(["back", "forward", "reload", "stop"]) })
+    .strict(),
+  "browser:tabs": z.object({ projectId: Id }).strict(),
+  /** A run's conversation (prompts, follow-ups, agent messages, steps), rebuilt from its redacted event log. */
+  "runs:chat": z.object({ runId: Id }).strict(),
+  /** Which chat's browser view is on screen (null: none). */
+  "runs:show": z.object({ runId: Id.nullable(), projectId: Id.optional() }).strict(),
+  /** `@` file search; returns tokens and display paths, never content. */
+  "files:search": z.object({ query: z.string().max(200) }).strict(),
+  /** Reads a file found by `files:search` as an attachment. */
+  "files:attach": z.object({ token: Id }).strict(),
   "runs:approve": z
     .object({ approvalId: Id, decision: z.enum(["allow_once", "reject", "take_control"]) })
     .strict(),

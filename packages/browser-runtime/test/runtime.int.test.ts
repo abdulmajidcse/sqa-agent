@@ -149,6 +149,25 @@ describe("browser runtime against the demo target", () => {
     expect(blocked.some((b) => b.method === "POST" && b.url.endsWith("/orders/ORD-1001/status"))).toBe(true);
   });
 
+  it("never opens the OS print dialog: print() is recorded, and a confirm is dismissed", async () => {
+    await login();
+    const tab = session.forAgent();
+    await tab.navigate(`${demo.url}/orders/ORD-1001`);
+    let obs = await session.observe();
+    await tab.click(byName(obs, "Print receipt").id);
+    await tab.click(byName(obs, "Archive order").id);
+    obs = await session.observe();
+    expect(obs.dialogs).toEqual([
+      expect.objectContaining({
+        type: "print",
+        handled: "suppressed",
+        message: expect.stringContaining("Order ORD-1001"),
+      }),
+      expect.objectContaining({ type: "confirm", handled: "dismissed", message: "Archive this order?" }),
+    ]);
+    expect(obs.visibleText.join("\n")).toContain("Archive cancelled.");
+  });
+
   it("rejects agent actions while the user is in control", async () => {
     await session.setController("user");
     expect(() => session.forAgent()).toThrow(/user is controlling/);

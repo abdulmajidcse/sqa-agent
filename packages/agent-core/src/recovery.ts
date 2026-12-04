@@ -38,13 +38,19 @@ export async function loadRecoveryState(repos: Repositories, runId: string) {
     last &&
     last.ok === null &&
     last.policyDecision !== "deny" &&
-    ["mutate", "upload", "destructive", "external"].includes(last.risk)
+    ["mutate", "upload", "destructive", "external", "execute"].includes(last.risk)
       ? { tool: last.tool, args: last.arguments }
       : undefined;
   // Prefer the checkpointed transcript, so the model continues with the history it had. Older runs without
   // checkpoints get a compact summary of their steps instead.
   const checkpoints = await repos.events.byType(runId, "transcript");
-  const restored = checkpoints.flatMap((e) => (e.payload as { messages?: unknown[] }).messages ?? []);
+  // A compacted history is written whole with `reset`, replacing the checkpoints before it.
+  let restored: unknown[] = [];
+  for (const e of checkpoints) {
+    const p = e.payload as { messages?: unknown[]; reset?: boolean };
+    if (p.reset) restored = [];
+    restored.push(...(p.messages ?? []));
+  }
   const parsed = restored.map((m) => AgentMessage.safeParse(m));
   const messages: AgentMessage[] =
     parsed.length && parsed.every((p) => p.success)
