@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type ElectronApplication, _electron as electron, expect, type Page, test } from "@playwright/test";
 import { type RunningDemo, startDemoTarget } from "@sqa/demo-target";
+import { createProject, signIn } from "./helpers";
 
 let app: ElectronApplication;
 let ui: Page;
@@ -112,7 +113,25 @@ test("shortcuts: ⌘B toggles the sidebar, ⌘N opens a new project", async () =
   await ui.keyboard.press("Escape");
 });
 
+test("the browser is hidden until shown; ⇧⌘B and the title bar button toggle it, and the choice is kept", async () => {
+  const mod = process.platform === "darwin" ? "Meta" : "Control";
+  await expect(ui.getByLabel("Address")).toHaveCount(0);
+  await expect(ui.getByTestId("toggle-browser")).toHaveAttribute("aria-pressed", "false");
+  // Shortcuts don't fire while typing in the composer.
+  await ui.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await ui.keyboard.press(`${mod}+Shift+B`);
+  await expect(ui.getByLabel("Address")).toBeVisible();
+  await ui.getByRole("button", { name: "Hide browser" }).click();
+  await expect(ui.getByLabel("Address")).toHaveCount(0);
+  await ui.getByRole("button", { name: "Show browser" }).click();
+  await expect(ui.getByLabel("Address")).toBeVisible();
+  await ui.reload();
+  await expect(ui.getByLabel("Address")).toBeVisible();
+});
+
 test("splitters resize the panes with the keyboard", async () => {
+  if (!(await ui.getByLabel("Address").count()))
+    await ui.getByRole("button", { name: "Show browser" }).click();
   const handle = ui.getByRole("separator").first();
   await expect(handle).toBeVisible();
   const pane = ui.locator(".mantine-Splitter-pane").first();
@@ -124,24 +143,64 @@ test("splitters resize the panes with the keyboard", async () => {
   await expect.poll(async () => (await pane.boundingBox())!.width - before).toBeGreaterThan(40);
 });
 
+test("browser: the user opens tabs, types addresses, searches and goes back like a normal browser", async () => {
+  await createProject(ui, "Browse");
+  const bar = ui.getByLabel("Address");
+  // A typed address opens in a tab of the project's browser.
+  await bar.click();
+  await bar.fill(`${demo.url}/help`);
+  await bar.press("Enter");
+  const page = async (part: string) => {
+    for (let i = 0; i < 100; i++) {
+      const p = app.windows().find((w) => w.url().startsWith(demo.url) && w.url().includes(part));
+      if (p) return p;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    throw new Error(`page ${part} not found`);
+  };
+  const help = await page("/help");
+  // The page is untrusted: no Node and no app bridge.
+  expect(await help.evaluate(() => typeof (globalThis as { process?: unknown }).process)).toBe("undefined");
+  expect(await help.evaluate(() => typeof (window as unknown as { sqa?: unknown }).sqa)).toBe("undefined");
+  await expect(ui.getByTestId("browser-tab")).toHaveCount(1);
+  await expect(bar).toHaveValue(`${demo.url}/help`);
+
+  // Links navigate; Back returns.
+  await help.evaluate(() => {
+    location.href = "/help/contact";
+  });
+  await expect(bar).toHaveValue(`${demo.url}/help/contact`);
+  await ui.getByRole("button", { name: "Back" }).click();
+  await expect(bar).toHaveValue(`${demo.url}/help`);
+  await ui.getByRole("button", { name: "Forward" }).click();
+  await expect(bar).toHaveValue(`${demo.url}/help/contact`);
+
+  // A new tab, then switching and closing.
+  await ui.getByRole("button", { name: "New tab" }).click();
+  await expect(ui.getByTestId("browser-tab")).toHaveCount(2);
+  await bar.fill(`${demo.url}/`);
+  await bar.press("Enter");
+  await expect(ui.locator('[data-testid="browser-tab"][data-active]')).toHaveAttribute("title", /\/login$/);
+  await ui.getByTestId("browser-tab").first().locator(".browser-tab-main").click();
+  await expect(bar).toHaveValue(`${demo.url}/help/contact`);
+  await ui
+    .getByTestId("browser-tab")
+    .nth(1)
+    .getByRole("button", { name: /^Close/ })
+    .click();
+  await expect(ui.getByTestId("browser-tab")).toHaveCount(1);
+
+  // Words that aren't an address become a Google search: covered by the address unit test, so no test loads a
+  // real site.
+});
+
 test("popups become tabs, off-site navigation is blocked, evidence and reports open", async () => {
-  await ui.getByTestId("new-project").click();
-  await ui.getByLabel("Target URL").fill(`${demo.url}/`);
-  await ui.getByLabel("Test account username (optional)").fill("qa.user@example.test");
-  await ui.getByLabel("Test account password (optional)").fill("Correct-Horse-9");
-  await ui.getByRole("button", { name: "Create project" }).click();
+  await createProject(ui);
   await ui.getByTestId("model-menu").click();
   await ui.getByRole("option", { name: /mock-sqa-1/ }).click();
-  await ui.getByLabel("Goal").fill("Test the complete login flow and give me a report.");
+  await ui.getByLabel("Goal").fill(`Test the complete login flow of ${demo.url}/ and give me a report.`);
   await ui.getByRole("button", { name: "Start run" }).click();
-  await ui.waitForTimeout(3000);
-  console.log(
-    "STARTERR",
-    await ui
-      .getByTestId("start-error")
-      .textContent()
-      .catch(() => "none"),
-  );
+  await signIn(ui);
   await expect(ui.getByTestId("agent-state")).toHaveText("COMPLETED", { timeout: 120_000 });
 
   // Evidence viewer: open a screenshot thumbnail and see the full image.
@@ -169,11 +228,7 @@ test("popups become tabs, off-site navigation is blocked, evidence and reports o
 });
 
 test("knowledge: a document is added as a redacted draft, then approved", async () => {
-  if (!((await invoke("projects:list")) as unknown[]).length) {
-    await ui.getByTestId("new-project").click();
-    await ui.getByLabel("Target URL").fill(`${demo.url}/`);
-    await ui.getByRole("button", { name: "Create project" }).click();
-  }
+  if (!((await invoke("projects:list")) as unknown[]).length) await createProject(ui);
   await ui.getByRole("button", { name: "Project knowledge" }).click();
   const dialog = ui.getByRole("dialog", { name: "Project knowledge" });
   await dialog.getByRole("button", { name: "Add document…" }).click();
@@ -192,49 +247,21 @@ test("knowledge: a document is added as a redacted draft, then approved", async 
   expect(db.includes(Buffer.from("sk-ant-api03-SHOULD-BE-REDACTED"))).toBe(false);
 });
 
-test("project tools: API and database tools are opt-in; only SELECT queries are accepted", async () => {
-  if (!((await invoke("projects:list")) as unknown[]).length) {
-    await ui.getByTestId("new-project").click();
-    await ui.getByLabel("Target URL").fill(`${demo.url}/`);
-    await ui.getByRole("button", { name: "Create project" }).click();
-  }
+test("settings: models and appearance only; API and database tools stay off", async () => {
   await ui.getByRole("button", { name: "Settings" }).click();
   const dialog = ui.getByRole("dialog", { name: "Settings" });
-  await dialog.getByRole("tab", { name: "Project tools" }).click();
+  await expect(dialog.getByRole("tab")).toHaveText(["Models", "Appearance"]);
+  await ui.keyboard.press("Escape");
   const projectId = ((await invoke("projects:list")) as { id: string }[])[0]!.id;
   expect(await invoke("tools:get", { projectId })).toEqual({ enabled: [], disabled: [] });
-  const toggle = dialog.getByRole("switch", { name: "Database queries" });
-  await dialog.locator(".mantine-Switch-track").nth(1).click();
-  await expect(toggle).toBeChecked();
-  await expect
-    .poll(async () => ((await invoke("tools:get", { projectId })) as { enabled: string[] }).enabled.sort())
-    .toEqual(["db_list_queries", "db_query"]);
-  // Only the opt-in tools can be enabled over IPC.
-  const err = await invoke("tools:set", { projectId, enabled: ["shell_exec"], disabled: [] }).then(
-    () => "accepted",
-    (e: Error) => e.message,
-  );
-  expect(err).toContain("invalid tools:set payload");
-
-  await dialog.getByLabel("Source name").fill("target");
-  await dialog.getByLabel("SQLite file").fill(sqliteFile);
-  await dialog.getByLabel("Query name").fill("orders_by_status");
-  await dialog.getByLabel("Parameters").fill("status:string");
-  await dialog.getByLabel("SELECT statement").fill("DELETE FROM orders");
-  await dialog.getByRole("button", { name: "Save data source" }).click();
-  await expect(ui.getByText("only a single SELECT statement is allowed")).toBeVisible();
-  await dialog.getByLabel("SELECT statement").fill("SELECT id FROM orders WHERE status = :status");
-  await dialog.getByRole("button", { name: "Save data source" }).click();
-  await expect(dialog.getByText("orders_by_status ·", { exact: false })).toBeVisible();
-  await ui.keyboard.press("Escape");
 });
 
 test("visual baselines: a changed view is accepted as the new baseline from the evidence tab", async () => {
-  await ui.getByTestId("new-project").click();
-  await ui.getByLabel("Target URL").fill(`${demo.url}/help`);
-  await ui.getByRole("button", { name: "Create project" }).click();
+  await createProject(ui, "Help pages");
   const run = async () => {
-    await ui.getByLabel("Goal").fill("Check visual appearance of the help pages.");
+    // Each run is its own chat; after one ends, the composer would send a follow-up to it.
+    await ui.getByTestId("new-chat").click();
+    await ui.getByLabel("Goal").fill(`Check visual appearance of the help pages at ${demo.url}/help`);
     await ui.getByRole("button", { name: "Start run" }).click();
     await expect(ui.getByTestId("agent-state")).toHaveText("COMPLETED", { timeout: 120_000 });
     await ui.getByRole("tab", { name: /Evidence/ }).click();

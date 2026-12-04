@@ -27,4 +27,16 @@ export function onRunUpdate(listener: (runId: string, update: RunUpdate) => void
   });
 }
 
+export function onBrowserUpdate(listener: (projectId: string, tabs: unknown[]) => void) {
+  return window.sqa.on("browser:update", (p) => {
+    const { projectId, tabs } = p as { projectId: string; tabs: unknown[] };
+    listener(projectId, tabs);
+  });
+}
+
+/** A system notification was clicked: show that chat. */
+export function onFocusChat(listener: (runId: string) => void) {
+  return window.sqa.on("app:focusChat", (p) => listener((p as { runId: string }).runId));
+}
+
 export type { ApprovalRequest, RunUpdate, UserInputRequest };

@@ -248,3 +248,25 @@ describe("action modes chosen by the user", () => {
     ).toBe(false);
   });
 });
+
+describe("commands on the user's computer", () => {
+  const cfg = (mode?: "autonomous" | "full" | "ask" | "read_only") => ({
+    environment: "production" as const,
+    allowedDomains: ["*"],
+    ...(mode ? { mode } : {}),
+  });
+  it.each([
+    ["autonomous", "allow"],
+    ["full", "require_approval"],
+    ["ask", "require_approval"],
+    ["read_only", "deny"],
+    [undefined, "require_approval"],
+  ] as const)("in %s mode a command is %s", (mode, decision) => {
+    expect(decide({ tool: "system_run_command", risk: "execute" }, cfg(mode)).decision).toBe(decision);
+  });
+  it('"*" allows any site for general chats', () => {
+    expect(decide({ tool: "browser_open", risk: "read", targetHost: "example.org" }, cfg()).decision).toBe(
+      "allow",
+    );
+  });
+});

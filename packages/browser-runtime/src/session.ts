@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import type { BrowserObservation, Controller } from "@sqa/shared";
 import type { CdpTransport } from "./cdp";
-import { ActionError, BrowserTab, type RequestGuard } from "./tab";
+import { ActionError, BrowserTab, type DialogEntry, type RequestGuard } from "./tab";
 
 export interface DownloadInfo {
   id: string;
@@ -49,7 +49,8 @@ export type SessionEvent =
   | { type: "tabs"; tabs: { id: string; title: string; url: string; active: boolean }[] }
   | { type: "navigated"; tabId: string; url: string }
   | { type: "controller"; controller: Controller }
-  | { type: "download"; download: DownloadInfo };
+  | { type: "download"; download: DownloadInfo }
+  | { type: "dialog"; tabId: string; dialog: DialogEntry };
 
 /**
  * One authoritative browser session per run, shared by the agent and the user. The controller decides who may
@@ -115,6 +116,7 @@ export class BrowserSession {
       },
     );
     await tab.init();
+    tab.onDialog((dialog) => this.emit({ type: "dialog", tabId: id, dialog }));
     tab.onNavigate((url) => {
       this.emit({ type: "navigated", tabId: id, url });
       this.emitTabs();

@@ -102,6 +102,10 @@ export interface AgentContext {
   knowledge: { ref: string; title: string; excerpt: string }[];
   /** Facts about the application the user confirmed in earlier runs (e.g. "orders need a manager to approve"). */
   memories?: { type: string; key: string; value: string }[];
+  /** Folder the system tools work in, when they are offered. */
+  workspace?: string;
+  /** The task list in the goal or its files: how many items, and which have no case yet (ids or titles). */
+  brief?: { total: number; uncovered: string[] };
   stepCount: number;
   remainingSteps: number;
 }

@@ -289,6 +289,22 @@ export const browserTools: AnyTool<ToolContext>[] = [
     }),
   ),
   defineTool({
+    ...base(
+      "browser_new_tab",
+      "Open a new tab (optionally at a URL within the allowed domains) and make it active, like a browser. Use it to compare pages side by side, keep a list open while checking details, or test behaviour across tabs.",
+    ),
+    input: z.object({ url: z.string().url().optional() }).strict(),
+    output: ActionOut,
+    risk: "read",
+    approval: "policy",
+    mutating: false,
+    handler: wrap(async ({ url }: { url?: string }, ctx) => {
+      ctx.browser.forAgent();
+      await ctx.browser.newTab(url);
+      return afterAction(ctx);
+    }),
+  }),
+  defineTool({
     ...base("browser_switch_tab", "Make another tab active."),
     input: z.object({ tabId: z.string().regex(/^tab-\d+$/) }).strict(),
     output: ActionOut,

@@ -1,5 +1,5 @@
 import { newId } from "@sqa/shared";
-import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import type { AppDatabase } from "./db";
 import * as t from "./schema";
 
@@ -24,12 +24,31 @@ export type ProjectMemoryRow = typeof t.projectMemories.$inferSelect;
 export type WorkflowNodeRow = typeof t.workflowNodes.$inferSelect;
 export type WorkflowTransitionRow = typeof t.workflowTransitions.$inferSelect;
 
+/**
+ * The built-in space for chats started without a project. It is a normal project row (runs, the browser profile and
+ * knowledge need one) that project lists leave out and that cannot be deleted.
+ */
+export const DEFAULT_PROJECT_ID = "prj_default";
+
 export class ProjectRepository {
   constructor(private readonly db: AppDatabase) {}
 
+  /** Creates the built-in no-project space if it is missing. */
+  async ensureDefault() {
+    if (await this.get(DEFAULT_PROJECT_ID)) return;
+    await this.db.insert(t.projects).values({ id: DEFAULT_PROJECT_ID, name: "No project", description: "" });
+    await this.db.insert(t.browserProfiles).values({
+      id: newId("bp"),
+      projectId: DEFAULT_PROJECT_ID,
+      partition: `persist:project-${DEFAULT_PROJECT_ID}`,
+      persistent: true,
+    });
+  }
+
+  /** The user's projects, newest first; the built-in no-project space is not one of them. */
   list() {
     return this.db.query.projects.findMany({
-      where: isNull(t.projects.archivedAt),
+      where: and(isNull(t.projects.archivedAt), ne(t.projects.id, DEFAULT_PROJECT_ID)),
       orderBy: desc(t.projects.createdAt),
       with: { environments: { orderBy: asc(t.environments.createdAt) } },
     });
@@ -48,7 +67,15 @@ export class ProjectRepository {
     return (await this.get(id))!;
   }
 
-  async update(id: string, patch: { name?: string; description?: string; defaultScope?: string | null }) {
+  async update(
+    id: string,
+    patch: {
+      name?: string;
+      description?: string;
+      defaultScope?: string | null;
+      workspaceDir?: string | null;
+    },
+  ) {
     await this.db.update(t.projects).set(patch).where(eq(t.projects.id, id));
     return this.get(id);
   }

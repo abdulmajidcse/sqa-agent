@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type ElectronApplication, _electron as electron, expect, type Page, test } from "@playwright/test";
 import { type RunningDemo, startDemoTarget } from "@sqa/demo-target";
+import { createProject, signIn } from "./helpers";
 
 let app: ElectronApplication;
 let ui: Page;
@@ -51,15 +52,13 @@ test("journey 1: login flow with OTP takeover, honest statuses and reports", asy
     "on",
   ]);
 
-  await ui.getByTestId("new-project").click();
-  await ui.getByLabel("Target URL").fill(`${demo.url}/`);
-  await ui.getByLabel("Test account username (optional)").fill("qa.user@example.test");
-  await ui.getByLabel("Test account password (optional)").fill("Correct-Horse-9");
-  await ui.getByRole("button", { name: "Create project" }).click();
-  await expect(ui.getByText(`${demo.url}/`, { exact: true })).toBeVisible();
-
-  await ui.getByLabel("Goal").fill("Test the complete login flow and give me a report.");
+  await createProject(ui);
+  // The browser starts hidden and opens by itself once the agent works on the site.
+  await expect(ui.getByTestId("address-bar")).toHaveCount(0);
+  await ui.getByLabel("Goal").fill(`Test the complete login flow of ${demo.url}/ and give me a report.`);
   await ui.getByRole("button", { name: "Start run" }).click();
+  await expect(ui.getByTestId("address-bar")).toBeVisible({ timeout: 60_000 });
+  await signIn(ui);
 
   // The agent pauses for the verification code and hands the shared browser to the user.
   await expect(ui.getByTestId("user-input-prompt")).toContainText("verification code", { timeout: 60_000 });
@@ -71,7 +70,7 @@ test("journey 1: login flow with OTP takeover, honest statuses and reports", asy
   const windowsBefore = (await app.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length)) as number;
   // The off-site link is clicked from the popup tab, so the verification page keeps a clean navigation state.
   await target.evaluate((u) => window.open(u, "_blank"), `${demo.url}/help/contact`);
-  await expect(ui.getByText("2 tabs")).toBeVisible();
+  await expect(ui.getByTestId("browser-tab")).toHaveCount(2);
   expect(await app.evaluate(({ BaseWindow }) => BaseWindow.getAllWindows().length)).toBe(windowsBefore);
   const popup = await targetPage("/help/contact");
   expect(await popup.evaluate(() => typeof (globalThis as { process?: unknown }).process)).toBe("undefined");
@@ -88,7 +87,7 @@ test("journey 1: login flow with OTP takeover, honest statuses and reports", asy
   await expect(ui.getByText("Blocked navigation to https://partner.example.invalid/popup")).toBeVisible();
   // Closing the popup returns the session to the verification tab.
   await popup.evaluate(() => window.close());
-  await expect(ui.getByText("2 tabs")).toBeHidden();
+  await expect(ui.getByTestId("browser-tab")).toHaveCount(0);
 
   const code = demo.state.lastOtp.get("qa.user@example.test")!;
   await target.getByRole("textbox", { name: /code/i }).fill(code);

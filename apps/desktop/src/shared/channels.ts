@@ -1,3 +1,6 @@
+/** Chats started without a project live in this built-in space (`DEFAULT_PROJECT_ID` in storage; a type check keeps them equal). */
+export const NO_PROJECT_ID = "prj_default";
+
 /** Channel names only (no zod), so the sandboxed preload bundle stays tiny. ipc.ts checks it matches the schemas. */
 export const INVOKE_CHANNELS = [
   "app:info",
@@ -6,6 +9,8 @@ export const INVOKE_CHANNELS = [
   "projects:update",
   "projects:remove",
   "projects:environments",
+  "projects:workspace",
+  "projects:pickWorkspace",
   "environments:add",
   "environments:update",
   "providers:list",
@@ -33,6 +38,8 @@ export const INVOKE_CHANNELS = [
   "attachments:pick",
   "attachments:add",
   "attachments:discard",
+  "voice:providers",
+  "voice:transcribe",
   "runs:start",
   "runs:cancel",
   "runs:list",
@@ -41,8 +48,22 @@ export const INVOKE_CHANNELS = [
   "runs:resumeInfo",
   "runs:resume",
   "runs:discard",
+  "runs:continue",
+  "runs:message",
+  "runs:mode",
+  "runs:show",
+  "runs:chat",
+  "files:search",
+  "files:attach",
   "control:return",
+  "control:credentials",
   "browser:bounds",
+  "browser:navigate",
+  "browser:newTab",
+  "browser:switchTab",
+  "browser:closeTab",
+  "browser:history",
+  "browser:tabs",
   "reports:open",
   "reports:export",
   "evidence:get",
@@ -50,7 +71,7 @@ export const INVOKE_CHANNELS = [
 ] as const;
 export type InvokeChannel = (typeof INVOKE_CHANNELS)[number];
 
-export const EVENT_CHANNELS = ["run:update"] as const;
+export const EVENT_CHANNELS = ["run:update", "browser:update", "app:focusChat"] as const;
 export type EventChannel = (typeof EVENT_CHANNELS)[number];
 
 /** Longest goal the composer accepts (about 25k tokens); long specs or pasted test plans fit. */

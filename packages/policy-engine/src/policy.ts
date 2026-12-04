@@ -51,6 +51,8 @@ export function labelIntent(label: string | undefined): "destructive" | "mutatin
 
 export function hostAllowed(host: string | undefined, allowedDomains: string[]): boolean {
   if (!host) return true;
+  // "*" allows any site: general chats that browse the web rather than test one application.
+  if (allowedDomains.includes("*")) return true;
   const h = host.toLowerCase();
   return allowedDomains.some((d) => {
     const domain = d.toLowerCase().replace(/^\*\./, "");
@@ -86,7 +88,8 @@ export function resolveMode(
  * action mode the user chose:
  * - read_only: changes, uploads, integrations and destructive actions are denied (signing in and typing are not)
  * - ask: every change, upload, download, integration and destructive action needs approval
- * - full: changes run without asking; destructive actions still need approval
+ * - full: changes run without asking; destructive actions and commands on the user's computer still need approval
+ * - autonomous: nothing needs approval (the domain allow-list and disabled tools still apply)
  * Without a mode ("auto"), non-production environments behave like full, and production-like environments ask for
  * changes and deny destructive actions unless the record is owned by the test run.
  */
@@ -132,11 +135,25 @@ export function decide(action: ActionDescriptor, config: PolicyConfig): PolicyDe
       reason: `${risk} action needs approval`,
       rule: `mode.ask.${risk}`,
     };
+  if (mode === "autonomous")
+    return {
+      decision: "allow",
+      reason: `${risk} action allowed in autonomous mode`,
+      rule: "mode.autonomous",
+    };
   if (mode === "full")
     return risk === "destructive"
       ? { decision: "require_approval", reason: "destructive action", rule: "mode.full.destructive" }
-      : { decision: "allow", reason: `${risk} action allowed in full-access mode`, rule: "mode.full" };
+      : risk === "execute"
+        ? {
+            decision: "require_approval",
+            reason: "runs a command on your computer",
+            rule: "mode.full.execute",
+          }
+        : { decision: "allow", reason: `${risk} action allowed in full-access mode`, rule: "mode.full" };
 
+  if (risk === "execute")
+    return { decision: "require_approval", reason: "runs a command on your computer", rule: "auto.execute" };
   if (!prod) {
     if (risk === "destructive")
       return {
@@ -217,7 +234,7 @@ export function decideRequest(
  * auto mode. Full access turns it off: the user chose to let the agent change data.
  */
 export function guardActive(mode: ActionMode | undefined, environment: EnvironmentKind): boolean {
-  if (mode === "full") return false;
+  if (mode === "full" || mode === "autonomous") return false;
   if (mode === "read_only" || mode === "ask") return true;
   return isProductionLike(environment);
 }

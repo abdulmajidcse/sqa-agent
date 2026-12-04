@@ -51,5 +51,11 @@ export const MIGRATIONS: { tag: string; statements: string[] }[] = [
       "ALTER TABLE `environments` ADD `action_mode` text;",
       "ALTER TABLE `test_runs` ADD `action_mode` text;"
     ]
+  },
+  {
+    "tag": "0003_tough_ted_forrester",
+    "statements": [
+      "ALTER TABLE `projects` ADD `workspace_dir` text;"
+    ]
   }
 ];

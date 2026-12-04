@@ -177,6 +177,14 @@ export class TestPlan {
     c.status = input.status;
     c.actual = input.actual ?? c.actual;
     c.statusReason = input.reason ?? (input.skipBasis ? `${input.skipBasis}` : null);
+    const notPassed = this.dependencyStatuses(id).filter((d) => d.status !== "PASS");
+    if (input.status === "PASS" && notPassed.length)
+      c.statusReason = [
+        c.statusReason,
+        `verified on its own; dependency ${notPassed.map((d) => `${d.caseId} was ${d.status ?? "not resolved"}`).join(", ")}`,
+      ]
+        .filter(Boolean)
+        .join("; ");
     c.blocker = input.status === "BLOCKED" ? input.blocker! : null;
     c.failureClassification = input.status === "FAIL" ? input.failureClassification! : null;
     c.completedAt = now;
@@ -208,6 +216,27 @@ export class TestPlan {
     this.currentCaseId = undefined;
     return closed;
   }
+
+  /**
+   * Reopens cases an earlier part of the run never reached (closed NOT_TESTED because the run stopped), so a follow-up
+   * in the same chat can test them. Cases with a verdict stay as they are.
+   */
+  reopenNeverRan(): CaseRecord[] {
+    const reopened = [...this.cases.values()].filter((c) => neverRan(c));
+    for (const c of reopened) {
+      c.status = null;
+      c.statusReason = null;
+      c.completedAt = null;
+    }
+    return reopened;
+  }
+}
+
+/** Reasons a run gives cases it never reached (`closeUnresolved`), as opposed to a verdict on the case itself. */
+const NEVER_RAN = /^(not run|run failed|run was cancelled|dependency ")/;
+
+export function neverRan(c: Pick<CaseRecord, "status" | "statusReason">) {
+  return c.status === "NOT_TESTED" && NEVER_RAN.test(c.statusReason ?? "");
 }
 
 export type StatusTotals = Record<CaseStatus, number> & { total: number; unresolved: number };

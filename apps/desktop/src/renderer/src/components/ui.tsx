@@ -14,21 +14,26 @@ import {
   IconCursorText,
   IconEye,
   IconFileDownload,
+  IconFileText,
   IconFlag,
+  IconFolder,
   IconHandStop,
   IconHourglass,
   IconKeyboard,
   IconLink,
   IconListCheck,
   IconLoader2,
+  IconPencil,
   IconPointer,
   IconRoute,
   IconSearch,
   IconSelector,
   IconShieldLock,
   IconSparkles,
+  IconTerminal2,
   IconUpload,
   IconWorld,
+  IconWorldSearch,
   IconX,
 } from "@tabler/icons-react";
 import type { ComponentType, ReactNode } from "react";
@@ -42,7 +47,7 @@ const TOOL_META: Record<
   {
     icon: Icon;
     verb: string;
-    group: "browser" | "verify" | "plan" | "evidence" | "file" | "human" | "knowledge";
+    group: "browser" | "verify" | "plan" | "evidence" | "file" | "human" | "knowledge" | "system" | "web";
   }
 > = {
   browser_open: { icon: IconWorld, verb: "Open page", group: "browser" },
@@ -56,6 +61,7 @@ const TOOL_META: Record<
   browser_scroll: { icon: IconArrowsVertical, verb: "Scroll", group: "browser" },
   browser_wait: { icon: IconHourglass, verb: "Wait", group: "browser" },
   browser_screenshot: { icon: IconCamera, verb: "Screenshot", group: "evidence" },
+  browser_new_tab: { icon: IconWorld, verb: "New tab", group: "browser" },
   browser_switch_tab: { icon: IconLink, verb: "Switch tab", group: "browser" },
   browser_close_tab: { icon: IconX, verb: "Close tab", group: "browser" },
   test_add_discovery: { icon: IconCompass, verb: "Discovered", group: "plan" },
@@ -79,6 +85,14 @@ const TOOL_META: Record<
   control_request_approval: { icon: IconShieldLock, verb: "Asked for approval", group: "human" },
   control_complete: { icon: IconCheck, verb: "Completed", group: "plan" },
   knowledge_search: { icon: IconSearch, verb: "Searched knowledge", group: "knowledge" },
+  web_search: { icon: IconWorldSearch, verb: "Searched the web", group: "web" },
+  web_fetch: { icon: IconWorld, verb: "Read page", group: "web" },
+  system_run_command: { icon: IconTerminal2, verb: "Ran", group: "system" },
+  system_read_file: { icon: IconFileText, verb: "Read", group: "system" },
+  system_write_file: { icon: IconPencil, verb: "Wrote", group: "system" },
+  system_edit_file: { icon: IconPencil, verb: "Edited", group: "system" },
+  system_list_files: { icon: IconFolder, verb: "Listed", group: "system" },
+  system_search_files: { icon: IconSearch, verb: "Searched files for", group: "system" },
 };
 
 export const GROUP_COLOR: Record<string, string> = {
@@ -89,6 +103,8 @@ export const GROUP_COLOR: Record<string, string> = {
   file: "grape",
   human: "yellow",
   knowledge: "blue",
+  system: "dark",
+  web: "blue",
 };
 
 export function toolMeta(name: string) {

@@ -57,8 +57,16 @@ export interface DialogEntry {
   at: string;
   type: string;
   message: string;
-  handled: "accepted" | "dismissed";
+  handled: "accepted" | "dismissed" | "suppressed";
 }
+
+/** CDP binding the print stub reports through; the page could call it too, which only records a print attempt. */
+const PRINT_BINDING = "__sqaPrintRequested";
+/**
+ * `window.print()` opens the operating system's print dialog, which no CDP command can close: every action would hang
+ * behind it. The app replaces it in every frame before page scripts run; the attempt is recorded as a dialog.
+ */
+const PRINT_STUB = `(() => { const report = globalThis.${PRINT_BINDING}; if (typeof report !== "function") return; delete globalThis.${PRINT_BINDING}; window.print = function print() { try { report(document.title || location.href); } catch {} }; })();`;
 
 export type RequestGuard = (req: { method: string; url: string; resourceType: string }) => {
   block: boolean;
@@ -110,6 +118,7 @@ export class BrowserTab {
   title = "";
   closed = false;
   private readonly navListeners = new Set<(url: string) => void>();
+  private readonly dialogListeners = new Set<(d: DialogEntry) => void>();
 
   constructor(options: TabOptions) {
     this.id = options.id;
@@ -134,6 +143,12 @@ export class BrowserTab {
       source: PAGE_AGENT_SOURCE,
       worldName: ISOLATED_WORLD,
     });
+    await this.cdp.send("Runtime.addBinding", { name: PRINT_BINDING });
+    await this.cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: PRINT_STUB,
+      runImmediately: true,
+    });
+    await this.cdp.send("Runtime.evaluate", { expression: PRINT_STUB }).catch(() => undefined);
     await this.cdp.send("Page.setInterceptFileChooserDialog", { enabled: true }).catch(() => undefined);
     const tree = await this.cdp.send<{ frameTree: { frame: { id: string; url: string } } }>(
       "Page.getFrameTree",
@@ -150,6 +165,18 @@ export class BrowserTab {
     if (guard)
       await this.cdp.send("Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Request" }] });
     else await this.cdp.send("Fetch.disable").catch(() => undefined);
+  }
+
+  /** Called for each dialog the page opened (already closed automatically) and each suppressed print. */
+  onDialog(listener: (d: DialogEntry) => void) {
+    this.dialogListeners.add(listener);
+    return () => this.dialogListeners.delete(listener);
+  }
+
+  private pushDialog(d: DialogEntry) {
+    this.dialogs.push(d);
+    if (this.dialogs.length > 50) this.dialogs.splice(0, this.dialogs.length - 50);
+    for (const l of this.dialogListeners) l(d);
   }
 
   onNavigate(listener: (url: string) => void) {
@@ -348,13 +375,24 @@ export class BrowserTab {
         const e = p as { type: string; message: string };
         // alert/beforeunload are acknowledged; confirm/prompt are dismissed so a dialog never approves an action.
         const accept = e.type === "alert" || e.type === "beforeunload";
-        this.dialogs.push({
+        this.pushDialog({
           at: now,
           type: e.type,
           message: e.message,
           handled: accept ? "accepted" : "dismissed",
         });
         void this.cdp.send("Page.handleJavaScriptDialog", { accept }).catch(() => undefined);
+        break;
+      }
+      case "Runtime.bindingCalled": {
+        const e = p as { name: string; payload: string };
+        if (e.name !== PRINT_BINDING) break;
+        this.pushDialog({
+          at: now,
+          type: "print",
+          message: `The page asked to print (${e.payload.slice(0, 200)}); the system print dialog is not available, so it was not opened.`,
+          handled: "suppressed",
+        });
         break;
       }
       case "Page.fileChooserOpened": {

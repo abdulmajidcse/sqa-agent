@@ -146,9 +146,22 @@ export function AttachmentChips({
   );
 }
 
+/** A file found by `@` search; main keeps the path behind the token. */
+interface FoundFile {
+  token: string;
+  name: string;
+  path: string;
+  size: number;
+}
+
+type Option =
+  | { value: string; kind: "doc"; doc: KnowledgeDoc }
+  | { value: string; kind: "file"; file: FoundFile };
+
 /**
- * `@` mentions, like Claude Code's file mentions: typing `@` in the goal lists the project's current knowledge
- * documents; picking one attaches its full text to the goal. Returns the dropdown and a key handler for the textarea.
+ * `@` mentions, like Claude Code's: typing `@` lists the project's current knowledge documents and files anywhere in
+ * the home folder whose path matches what follows the `@`. Picking a document attaches its full text; picking a file
+ * reads it (in main) as an attachment. Returns the dropdown and a key handler for the textarea.
  */
 export function useMentions({
   projectId,
@@ -156,24 +169,47 @@ export function useMentions({
   setGoal,
   caret,
   onMention,
+  onFile,
 }: {
   projectId: string | null;
   goal: string;
   setGoal: (g: string) => void;
   caret: () => number;
   onMention: (d: MentionedDoc) => void;
+  onFile: (f: PickedFile) => void;
 }) {
   const [docs, setDocs] = useState<KnowledgeDoc[]>([]);
+  const [found, setFound] = useState<FoundFile[]>([]);
+  const [searching, setSearching] = useState(false);
   const combobox = useCombobox();
   // The `@word` right before the caret, if any.
   const [query, setQuery] = useState<{ start: number; text: string } | null>(null);
+  const open = query !== null;
 
   useEffect(() => {
-    if (!query || !projectId) return;
+    if (!open || !projectId) return;
     call<KnowledgeDoc[]>("knowledge:list", { projectId })
       .then((d) => setDocs(d.filter((x) => !x.supersededBy)))
       .catch(() => setDocs([]));
-  }, [query, projectId]);
+  }, [open, projectId]);
+
+  // Searching the disk is debounced; results for an older query are dropped.
+  const text = query?.text;
+  useEffect(() => {
+    if (text === undefined) return;
+    let stale = false;
+    setSearching(true);
+    const t = setTimeout(() => {
+      call<FoundFile[]>("files:search", { query: text })
+        .then((f) => !stale && setFound(f))
+        .catch(() => !stale && setFound([]))
+        .finally(() => !stale && setSearching(false));
+    }, 150);
+    return () => {
+      stale = true;
+      clearTimeout(t);
+    };
+  }, [text]);
 
   const update = (value: string, at: number) => {
     const m = /(^|\s)@([^\s@]*)$/.exec(value.slice(0, at));
@@ -186,41 +222,65 @@ export function useMentions({
     }
   };
 
-  const matches = query ? docs.filter((d) => d.title.toLowerCase().includes(query.text)).slice(0, 8) : [];
+  const options: Option[] = query
+    ? [
+        ...docs
+          .filter((d) => d.title.toLowerCase().includes(query.text))
+          .slice(0, 5)
+          .map((doc) => ({ value: `doc:${doc.id}`, kind: "doc" as const, doc })),
+        ...found.slice(0, 10).map((file) => ({ value: `file:${file.token}`, kind: "file" as const, file })),
+      ]
+    : [];
 
-  const choose = (id: string) => {
-    const d = docs.find((x) => x.id === id);
-    if (!d || !query) return;
-    // Replace the typed `@word` with `@Title `.
-    const end = caret();
-    setGoal(`${goal.slice(0, query.start)}@${d.title} ${goal.slice(end)}`);
-    onMention(d);
+  const close = () => {
     setQuery(null);
     combobox.closeDropdown();
   };
 
+  const choose = (value: string) => {
+    const o = options.find((x) => x.value === value);
+    if (!o || !query) return;
+    const end = caret();
+    const label = o.kind === "doc" ? o.doc.title : o.file.name;
+    // Replace the typed `@word` with `@name `.
+    setGoal(`${goal.slice(0, query.start)}@${label} ${goal.slice(end)}`);
+    if (o.kind === "doc") onMention(o.doc);
+    else call<PickedFile>("files:attach", { token: o.file.token }).then(onFile).catch(notifyAttachError);
+    close();
+  };
+
   const dropdown = (
     <Combobox.Dropdown hidden={!query}>
-      <Combobox.Options>
-        {!matches.length ? (
-          <Combobox.Empty>
-            {docs.length
-              ? "No matching documents"
-              : "No project documents yet. Add them in Project knowledge."}
-          </Combobox.Empty>
+      <Combobox.Options mah={320} style={{ overflowY: "auto" }}>
+        {!options.length ? (
+          <Combobox.Empty>{searching ? "Searching files…" : "No matching documents or files"}</Combobox.Empty>
         ) : (
-          matches.map((d) => (
-            <Combobox.Option key={d.id} value={d.id}>
-              <Group gap={8} wrap="nowrap">
-                <IconBook size={14} color="var(--app-text-3)" />
-                <Text size="sm" truncate>
-                  {d.title}
-                </Text>
-                <Text size="xs" c="var(--app-text-3)">
-                  v{d.version}
-                  {d.approvalStatus === "approved" ? "" : " · draft"}
-                </Text>
-              </Group>
+          options.map((o) => (
+            <Combobox.Option key={o.value} value={o.value}>
+              {o.kind === "doc" ? (
+                <Group gap={8} wrap="nowrap">
+                  <IconBook size={14} color="var(--mantine-color-indigo-6)" />
+                  <Text size="sm" truncate>
+                    {o.doc.title}
+                  </Text>
+                  <Text size="xs" c="var(--app-text-3)">
+                    v{o.doc.version}
+                    {o.doc.approvalStatus === "approved" ? "" : " · draft"}
+                  </Text>
+                </Group>
+              ) : (
+                <Group gap={8} wrap="nowrap">
+                  <IconFileText size={14} color="var(--app-text-3)" />
+                  <div style={{ minWidth: 0 }}>
+                    <Text size="sm" truncate>
+                      {o.file.name}
+                    </Text>
+                    <Text size="xs" c="var(--app-text-3)" truncate>
+                      {o.file.path}
+                    </Text>
+                  </div>
+                </Group>
+              )}
             </Combobox.Option>
           ))
         )}
@@ -233,13 +293,11 @@ export function useMentions({
     if (!combobox.dropdownOpened || !query) return false;
     if (e.key === "ArrowDown") combobox.selectNextOption();
     else if (e.key === "ArrowUp") combobox.selectPreviousOption();
-    else if ((e.key === "Enter" || e.key === "Tab") && matches.length) {
+    else if ((e.key === "Enter" || e.key === "Tab") && options.length) {
       const i = combobox.getSelectedOptionIndex();
-      choose((matches[i] ?? matches[0])!.id);
-    } else if (e.key === "Escape") {
-      setQuery(null);
-      combobox.closeDropdown();
-    } else return false;
+      choose((options[i] ?? options[0])!.value);
+    } else if (e.key === "Escape") close();
+    else return false;
     e.preventDefault();
     return true;
   };

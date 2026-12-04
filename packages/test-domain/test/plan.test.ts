@@ -88,10 +88,16 @@ describe("status rules", () => {
       ).ok,
     ).toBe(true);
   });
-  it("rejects PASS when a dependency did not pass", () => {
+  it("lets a case PASS on its own evidence when a dependency failed, and notes the dependency", () => {
     const { plan, a, b } = setup();
     plan.resolve(a.id, { status: "FAIL", actual: "x", failureClassification: "UNKNOWN" }, executed);
-    expect(plan.resolve(b.id, { status: "PASS" }, executed).ok).toBe(false);
+    expect(plan.resolve(b.id, { status: "PASS" }, executed).ok).toBe(true);
+    expect(plan.getCase(b.id).statusReason).toBe(`verified on its own; dependency ${a.id} was FAIL`);
+  });
+  it("still rejects PASS without the case's own steps, evidence and assertions", () => {
+    const { plan, a, b } = setup();
+    plan.resolve(a.id, { status: "FAIL", actual: "x", failureClassification: "UNKNOWN" }, executed);
+    expect(plan.resolve(b.id, { status: "PASS" }, { ...executed, assertions: [] }).ok).toBe(false);
   });
 });
 
@@ -104,6 +110,15 @@ describe("closing a run", () => {
     expect(plan.getCase(b.id).status).toBe("NOT_TESTED");
     expect(plan.getCase(b.id).statusReason).toContain(a.id);
     expect(plan.unresolved()).toHaveLength(0);
+  });
+  it("reopens cases a stopped run never reached, keeping verdicts", () => {
+    const { plan, a, b } = setup();
+    plan.resolve(a.id, { status: "PASS" }, executed);
+    plan.closeUnresolved("not run: step limit of 5 reached");
+    expect(plan.getCase(b.id).status).toBe("NOT_TESTED");
+    expect(plan.reopenNeverRan().map((c) => c.id)).toEqual([b.id]);
+    expect(plan.getCase(b.id).status).toBeNull();
+    expect(plan.getCase(a.id).status).toBe("PASS");
   });
   it("detects dependency cycles", () => {
     const { plan, a, b } = setup();

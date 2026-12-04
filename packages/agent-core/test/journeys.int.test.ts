@@ -32,7 +32,13 @@ afterEach(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-async function setup(kind: "local" | "production", otp = true, path = "/", actionMode?: string) {
+async function setup(
+  kind: "local" | "production",
+  otp = true,
+  path = "/",
+  actionMode?: string,
+  storedAccount = true,
+) {
   demo = await startDemoTarget({ otp });
   const repos = createRepositories(storage.db);
   const credentials = new MemoryCredentialStore();
@@ -45,7 +51,7 @@ async function setup(kind: "local" | "production", otp = true, path = "/", actio
     baseUrl: `${demo.url}${path}`,
     kind,
     allowedDomains: ["127.0.0.1"],
-    credentialRefs: { username: "demo.username", password: "demo.password" },
+    credentialRefs: storedAccount ? { username: "demo.username", password: "demo.password" } : {},
     qaRecordPrefixes: ["QA-AUTO"],
     actionMode: actionMode ?? null,
   });
@@ -65,6 +71,12 @@ function human(
       return decide(r);
     },
     async userInput(r) {
+      // Sign-in details typed into the app's form.
+      if (r.kind === "credentials")
+        return {
+          completed: true,
+          secrets: { username: "qa.user@example.test", password: "Correct-Horse-9" },
+        };
       if (r.kind !== "otp") return { completed: true };
       const session = getSession();
       await session.setController("user");
@@ -177,16 +189,20 @@ describe("journey 1: login flow on the local demo", () => {
     const model = buildReportModel(await reportInput(repos, runId, { appVersion: "test" }));
     expect(model.totals).toMatchObject({ PASS: 4, total: 4 });
     const md = renderMarkdown(model);
-    expect(md).toMatch(/^# Test the complete login flow/);
+    // A title for what was tested, not the request; each test with what was expected and what happened.
+    expect(md).toMatch(/^# /);
+    expect(md).not.toMatch(/^# Test the complete login flow/);
     for (const title of Object.keys(byTitle)) expect(md).toContain(title);
-    expect(md).toContain("## 22. Policy exclusions and approvals");
-    expect(md).toContain("**Allowed actions:** Automatic, non-production");
-    expect(md).not.toContain("Correct-Horse-9");
+    expect(md).toContain("**Expected:**");
+    expect(md).toContain("**What happened:**");
+    expect(md).toContain("All 4 tests have a result.");
+    for (const internal of ["case_", "ev_", runId, "mock", "tokens", dir, "Correct-Horse-9"])
+      expect(md).not.toContain(internal);
     const docx = await renderDocx(model);
     expect(docx.subarray(0, 2).toString()).toBe("PK");
     const xml = strFromU8(unzipSync(new Uint8Array(docx))["word/document.xml"]!);
     expect(xml).toContain("Sign-in with valid credentials succeeds");
-    expect(xml).toContain("Executive summary");
+    expect(xml).toContain("Test results");
     expect(xml).not.toContain("Correct-Horse-9");
     // Screenshot evidence exists on disk with hashes.
     const shots = detail.evidence.filter((e) => e.type === "screenshot");
@@ -264,6 +280,45 @@ describe("action modes chosen by the user", () => {
     expect(approvals.some((a) => a.risk === "mutate" || a.risk === "upload")).toBe(true);
     expect(demo.state.orders.find((o) => o.id === "ORD-1001")!.status).toBe("Pending");
     expect(demo.state.orders.every((o) => !o.customer.startsWith("QA-AUTO"))).toBe(true);
+  }, 180_000);
+
+  it("auto on a production-classified target never stops to ask", async () => {
+    const reuse = await setup("production", true, "/", "autonomous");
+    const { state, detail, approvals, runId } = await runJourney(
+      "Discover and test the order flow.",
+      "production",
+      () => "reject",
+      undefined,
+      "/",
+      reuse,
+    );
+    expect(state).toBe("COMPLETED");
+    expect(detail.actionMode).toBe("autonomous");
+    expect(approvals).toEqual([]);
+    expect(detail.steps.some((s) => s.policyDecision === "require_approval")).toBe(false);
+    // Changes went through without asking.
+    expect(demo.state.orders.some((o) => o.customer.startsWith("QA-AUTO"))).toBe(true);
+    const json = JSON.parse(readFileSync(join(dir, "reports", runId, "report.json"), "utf8"));
+    expect(json.safety.actionMode).toBe("autonomous");
+    expect(json.reconciliation.ok).toBe(true);
+  }, 180_000);
+
+  it("without a stored account, the agent asks for sign-in details and uses them by reference only", async () => {
+    const reuse = await setup("local", false, "/", undefined, false);
+    const { state, detail, updates, repos, runId } = await runJourney(
+      "Test the complete login flow and give me a report.",
+      "local",
+      undefined,
+      undefined,
+      "/",
+      reuse,
+    );
+    expect(state).toBe("COMPLETED");
+    const asked = updates.filter((u) => u.type === "user_input");
+    expect(asked.some((u) => u.type === "user_input" && u.request?.kind === "credentials")).toBe(true);
+    expect(detail.cases.some((c) => c.status === "PASS" && /valid|success/i.test(c.title))).toBe(true);
+    const dump = JSON.stringify(await repos.events.list(runId)) + JSON.stringify(detail);
+    expect(dump).not.toContain("Correct-Horse-9");
   }, 180_000);
 });
 
@@ -658,6 +713,230 @@ describe("API tool through the runtime", () => {
   }, 120_000);
 });
 
+describe("finishing", () => {
+  it("pushes back when the agent finishes with cases that have no result, then lets it finish", async () => {
+    const { repos, credentials, project, env } = await setup("local");
+    const errors: string[] = [];
+    let turn = 0;
+    const scripted: import("@sqa/shared").ModelProvider = {
+      id: "scripted",
+      getCapabilities: () => new MockProvider().getCapabilities(),
+      testConnection: () => new MockProvider().testConnection(),
+      cancel: async () => undefined,
+      continueResponse: async () => ({ type: "completion", summary: "x" }),
+      createResponse: async (r) => {
+        const results = r.messages.flatMap((m) => (m.role === "tool" ? m.results : []));
+        const out = (id: string) =>
+          results.find((x) => x.callId === id)?.output as { id: string } | undefined;
+        for (const x of results) if (!x.ok && x.error && !errors.includes(x.error)) errors.push(x.error);
+        const t = turn++;
+        const calls: import("@sqa/shared").ToolCall[][] = [
+          [{ id: "s", name: "test_create_suite", arguments: { title: "Orders" } }],
+          [
+            {
+              id: "c",
+              name: "test_create_case",
+              arguments: {
+                suiteId: out("s")?.id,
+                title: "Print receipt",
+                objective: "Print",
+                expected: "Prints",
+              },
+            },
+          ],
+          [{ id: "f1", name: "test_finish", arguments: { summary: "Done early" } }],
+          [
+            {
+              id: "n",
+              name: "test_mark_not_tested",
+              arguments: { caseId: out("c")?.id, reason: "printer out of scope" },
+            },
+          ],
+          [{ id: "f2", name: "test_finish", arguments: { summary: "Done" } }],
+          [{ id: "done", name: "control_complete", arguments: { summary: "Done" } }],
+        ];
+        const next = calls[t];
+        return next ? { type: "tool_calls", calls: next } : { type: "completion", summary: "done" };
+      },
+    };
+    const knowledge = new KnowledgeService(repos.knowledge, new Redactor());
+    const r = await createRun({
+      repos,
+      credentials,
+      dataDir: dir,
+      projectId: project.id,
+      environmentId: env.id,
+      providerConfigId: "scripted",
+      providerLabel: "scripted",
+      provider: scripted,
+      system: SYSTEM_PROMPT,
+      goal: "Test printing.",
+      host: await ChromiumTestHost.launch(),
+      human: { approve: async () => "reject", userInput: async () => ({ completed: true }) },
+      fixtures: (c) =>
+        new FixtureManager(repos.fixtures, {
+          projectId: project.id,
+          libraryDir: join(dir, "fixtures"),
+          sandboxDir: c.sandboxDir,
+          environmentKind: c.environmentKind,
+          destinationHost: c.destinationHost,
+        }),
+      knowledge: (k) => knowledge.retriever(project.id, k),
+      downloads: { analyze: (p, f, m) => analyzeFile(p, f, m) },
+      log: silentLogger,
+      appVersion: "test",
+    });
+    expect(await r.runtime.run()).toBe("COMPLETED");
+    await r.dispose();
+    expect(errors).toEqual([
+      expect.stringMatching(/^not finished: .* 1 case\(s\) have no result yet: .*"Print receipt"/),
+    ]);
+    const detail = (await repos.runs.detail(r.run.id))!;
+    expect(detail.cases.map((c) => [c.status, c.statusReason])).toEqual([
+      ["NOT_TESTED", "printer out of scope"],
+    ]);
+  }, 120_000);
+});
+
+describe("a brief that lists the flows", () => {
+  it("keeps the agent testing until every listed item has a case, then reports the rest as not tested", async () => {
+    const { repos, credentials, project, env } = await setup("local");
+    const errors: string[] = [];
+    const states: string[] = [];
+    let turn = 0;
+    const brief = [
+      "# Day pack",
+      "- [ ] **F1. Print a receipt**",
+      "  - Must be true: The receipt shows the order total.",
+      "- [ ] **F2. Archive an order**",
+      "  - Must be true: The order leaves the list.",
+      "- [ ] **F3. Export orders**",
+      "  - Must be true: A CSV downloads.",
+      "- [ ] **F4. Search orders**",
+      "  - Must be true: Matching orders are listed.",
+    ].join("\n");
+    const scripted: import("@sqa/shared").ModelProvider = {
+      id: "scripted",
+      getCapabilities: () => new MockProvider().getCapabilities(),
+      testConnection: () => new MockProvider().testConnection(),
+      cancel: async () => undefined,
+      continueResponse: async () => ({ type: "completion", summary: "x" }),
+      createResponse: async (r) => {
+        const results = r.messages.flatMap((m) => (m.role === "tool" ? m.results : []));
+        const out = (id: string) =>
+          results.find((x) => x.callId === id)?.output as { id: string } | undefined;
+        for (const x of results) if (!x.ok && x.error && !errors.includes(x.error)) errors.push(x.error);
+        const last = r.messages.at(-1);
+        if (last && "context" in last && last.context) states.push(last.context);
+        const finish = (id: string): import("@sqa/shared").ToolCall[] => [
+          { id: `${id}a`, name: "test_finish", arguments: { summary: "Done" } },
+          {
+            id: `${id}b`,
+            name: "control_complete",
+            arguments: { summary: "Done", title: "Order handling flows: local demo" },
+          },
+        ];
+        const t = turn++;
+        const calls: (import("@sqa/shared").ToolCall[] | "text")[] = [
+          [{ id: "s", name: "test_create_suite", arguments: { title: "Day pack" } }],
+          [
+            {
+              id: "c1",
+              name: "test_create_case",
+              arguments: {
+                suiteId: out("s")?.id,
+                title: "F1 Print a receipt",
+                objective: "Print",
+                expected: "Total shown",
+              },
+            },
+          ],
+          [
+            {
+              id: "n1",
+              name: "test_mark_not_tested",
+              arguments: { caseId: out("c1")?.id, reason: "printer out of scope" },
+            },
+          ],
+          // Stops after one of four items: pushed back with the three missing ones.
+          finish("f1"),
+          // A progress note in text instead of testing does not end the run while items are missing.
+          "text",
+          [
+            {
+              id: "c2",
+              name: "test_create_case",
+              arguments: {
+                suiteId: out("s")?.id,
+                title: "F2 Archive an order",
+                objective: "Archive",
+                expected: "Leaves the list",
+              },
+            },
+          ],
+          // Made progress (a new case) and still incomplete: pushed back again.
+          finish("f2"),
+          // No progress since: allowed to finish.
+          finish("f3"),
+        ];
+        const next = calls[t];
+        if (next === "text") return { type: "assistant_message", text: "1 of 4 flows done so far." };
+        return next ? { type: "tool_calls", calls: next } : { type: "completion", summary: "done" };
+      },
+    };
+    const knowledge = new KnowledgeService(repos.knowledge, new Redactor());
+    const r = await createRun({
+      repos,
+      credentials,
+      dataDir: dir,
+      projectId: project.id,
+      environmentId: env.id,
+      providerConfigId: "scripted",
+      providerLabel: "scripted",
+      provider: scripted,
+      system: SYSTEM_PROMPT,
+      goal: "complete qa",
+      attachments: [{ kind: "text", name: "pack.md", mediaType: "text/markdown", text: brief }],
+      host: await ChromiumTestHost.launch(),
+      human: { approve: async () => "reject", userInput: async () => ({ completed: true }) },
+      fixtures: (c) =>
+        new FixtureManager(repos.fixtures, {
+          projectId: project.id,
+          libraryDir: join(dir, "fixtures"),
+          sandboxDir: c.sandboxDir,
+          environmentKind: c.environmentKind,
+          destinationHost: c.destinationHost,
+        }),
+      knowledge: (k) => knowledge.retriever(project.id, k),
+      downloads: { analyze: (p, f, m) => analyzeFile(p, f, m) },
+      log: silentLogger,
+      appVersion: "test",
+    });
+    expect(await r.runtime.run()).toBe("COMPLETED");
+    await r.dispose();
+    expect(turn).toBe(8);
+    expect(errors[0]).toMatch(
+      /^not finished: .*lists 4 items to test and 3 have no case yet: F2 Archive an order; F3/,
+    );
+    expect(errors.some((e) => /2 have no case yet: F3 Export orders; F4 Search orders/.test(e))).toBe(true);
+    expect(states.some((c) => c.includes("Brief checklist: 4 items, 3 without a case yet: F2, F3, F4"))).toBe(
+      true,
+    );
+    // Items never planned still appear, as not tested, so the report covers the whole brief.
+    const detail = (await repos.runs.detail(r.run.id))!;
+    expect(detail.cases.map((c) => [c.title, c.status])).toEqual([
+      ["F1 Print a receipt", "NOT_TESTED"],
+      ["F2 Archive an order", "NOT_TESTED"],
+      ["F3 Export orders", "NOT_TESTED"],
+      ["F4 Search orders", "NOT_TESTED"],
+    ]);
+    expect(detail.cases.find((c) => c.title.startsWith("F4"))!.expected).toBe("Matching orders are listed.");
+    const md = renderMarkdown(buildReportModel(await reportInput(repos, r.run.id, { appVersion: "test" })));
+    expect(md).toMatch(/^# Order handling flows: local demo\n/);
+    expect(md).toContain("**What happened:** Not tested: testing ended before this test was reached.");
+  }, 120_000);
+});
+
 describe("project memory", () => {
   it("proposals stay out of the model's context until the user confirms them", async () => {
     const project = await setup("local");
@@ -737,4 +1016,406 @@ describe("visual baselines across runs", () => {
     const third = await runJourney(goal, "production", undefined, undefined, "/help", project);
     expect(outcomes(third.detail).every((v) => v.outcome === "match")).toBe(true);
   }, 300_000);
+});
+
+describe("chat: follow-ups, messages while running, codes sent in chat", () => {
+  /** Shared createRun options for one project; `human` decides how the OTP request is answered. */
+  async function chatBase(h: HumanInterface) {
+    const ctx = await setup("local");
+    const knowledge = new KnowledgeService(ctx.repos.knowledge, new Redactor());
+    return {
+      ctx,
+      base: {
+        repos: ctx.repos,
+        credentials: ctx.credentials,
+        dataDir: dir,
+        projectId: ctx.project.id,
+        environmentId: ctx.env.id,
+        providerConfigId: "mock",
+        providerLabel: "Deterministic mock (mock-sqa-1)",
+        system: SYSTEM_PROMPT,
+        human: h,
+        fixtures: (c: { sandboxDir: string; environmentKind: string; destinationHost: () => string }) =>
+          new FixtureManager(ctx.repos.fixtures, {
+            projectId: ctx.project.id,
+            libraryDir: join(dir, "fixtures"),
+            sandboxDir: c.sandboxDir,
+            environmentKind: c.environmentKind,
+            destinationHost: c.destinationHost,
+          }),
+        knowledge: (k: string) => knowledge.retriever(ctx.project.id, k),
+        downloads: { analyze: (p: string, f: string, m: string) => analyzeFile(p, f, m) },
+        log: silentLogger,
+        appVersion: "test",
+      },
+    };
+  }
+
+  it("a follow-up continues the ended chat with its history and earlier files, in a new tab", async () => {
+    let sessionRef: import("@sqa/browser-runtime").BrowserSession | undefined;
+    const { ctx, base } = await chatBase(human(() => sessionRef!, []));
+    const first = await createRun({
+      ...base,
+      goal: "Smoke-test the main pages and report any console errors.",
+      attachments: [
+        {
+          kind: "text",
+          name: "spec.md",
+          mediaType: "text/markdown",
+          text: "# Spec\nThe home page lists orders.",
+        },
+      ],
+      provider: new MockProvider(),
+      host: await ChromiumTestHost.launch(),
+    });
+    sessionRef = first.session;
+    expect(await first.runtime.run()).toBe("COMPLETED");
+    await first.dispose();
+    const runId = first.run.id;
+    const casesBefore = (await ctx.repos.runs.detail(runId))!.cases.length;
+
+    const updates: RunUpdate[] = [];
+    const second = await createRun({
+      ...base,
+      goal: "ignored for a follow-up",
+      resumeRunId: runId,
+      followUp: { text: "Now do QA based on the md files I attached." },
+      provider: new MockProvider(),
+      host: await ChromiumTestHost.launch(),
+      onUpdate: (_id, u) => updates.push(u),
+    });
+    sessionRef = second.session;
+    expect(second.run.id).toBe(runId);
+    const state = await second.runtime.run();
+    const tabs = second.session.tabList();
+    await second.dispose();
+
+    expect(state).toBe("COMPLETED");
+    const detail = (await ctx.repos.runs.detail(runId))!;
+    // Same run, earlier plan kept, one new case for the follow-up that passed.
+    expect(detail.cases.length).toBe(casesBefore + 1);
+    const fu = detail.cases.find((c) => c.title.startsWith("Follow-up: Now do QA based on the md files"))!;
+    expect(fu.status).toBe("PASS");
+    // The model still had the file attached in the first message, and said which one it used.
+    expect(fu.objective).toContain("spec.md");
+    expect(detail.summary).toContain("spec.md");
+    // The follow-up opened its page in a second tab.
+    expect(detail.steps.some((s) => s.tool === "browser_new_tab" && s.ok)).toBe(true);
+    expect(tabs.length).toBe(2);
+    // Chat history: the original prompt, then the follow-up; the summary was said in the chat.
+    const events = await ctx.repos.events.list(runId);
+    expect(events.filter((e) => e.type === "run_started").length).toBe(1);
+    expect(events.filter((e) => e.type === "run_continued").length).toBe(1);
+    expect(
+      updates.some((u) => u.type === "message" && u.role === "assistant" && /Follow-up 1/.test(u.text)),
+    ).toBe(true);
+    // Reports were rewritten and still reconcile.
+    const json = JSON.parse(readFileSync(join(dir, "reports", runId, "report.json"), "utf8"));
+    expect(json.totals.total).toBe(casesBefore + 1);
+    expect(json.reconciliation.ok).toBe(true);
+  }, 180_000);
+
+  it("a one-time code sent in chat answers the OTP request, is filled by reference and never stored", async () => {
+    let runtime: import("../src").AgentRuntime | undefined;
+    let otp = "";
+    const asked: string[] = [];
+    // The user does not take over the browser: they paste the code into the chat instead.
+    const h: HumanInterface = {
+      approve: async () => "allow_once",
+      userInput: (r) => {
+        asked.push(r.kind);
+        if (r.kind === "otp") {
+          otp = demo.state.lastOtp.get("qa.user@example.test")!;
+          setTimeout(() => void runtime!.sendUserMessage(`here is the code ${otp}`), 50);
+        }
+        return new Promise(() => undefined);
+      },
+    };
+    const { ctx, base } = await chatBase(h);
+    const r = await createRun({
+      ...base,
+      goal: "Test the complete login flow and give me a report.",
+      provider: new MockProvider(),
+      host: await ChromiumTestHost.launch(),
+    });
+    runtime = r.runtime;
+    expect(await r.runtime.run()).toBe("COMPLETED");
+    await r.dispose();
+    expect(asked).toContain("otp");
+    const detail = (await ctx.repos.runs.detail(r.run.id))!;
+    expect(detail.cases.find((c) => c.title === "Sign-in with valid credentials succeeds")?.status).toBe(
+      "PASS",
+    );
+    const fill = detail.steps.find(
+      (s) =>
+        s.tool === "browser_fill" &&
+        (s.arguments as { secretRef?: string }).secretRef?.startsWith("chat_code_"),
+    );
+    expect(fill?.ok).toBe(true);
+    // The code is nowhere: not in steps, events (including the transcript the model saw) or reports.
+    expect(otp).toMatch(/^\d{6}$/);
+    const all =
+      JSON.stringify(detail) +
+      JSON.stringify(await ctx.repos.events.list(r.run.id)) +
+      readFileSync(join(dir, "reports", r.run.id, "report.json"), "utf8");
+    expect(all).not.toContain(otp);
+    expect(all).toContain("here is the code [REDACTED]");
+  }, 180_000);
+
+  it("a message sent while the agent works reaches the model at its next turn", async () => {
+    let sessionRef: import("@sqa/browser-runtime").BrowserSession | undefined;
+    const { ctx, base } = await chatBase(human(() => sessionRef!, []));
+    const mock = new MockProvider();
+    const seen: string[] = [];
+    let runtime: import("../src").AgentRuntime | undefined;
+    let turns = 0;
+    const spy: import("@sqa/shared").ModelProvider = {
+      id: "mock",
+      getCapabilities: () => mock.getCapabilities(),
+      testConnection: () => mock.testConnection(),
+      cancel: async () => undefined,
+      continueResponse: (q) => mock.continueResponse(q),
+      createResponse: async (q) => {
+        if (++turns === 2) await runtime!.sendUserMessage("Also check the footer links.");
+        for (const m of q.messages) if (m.role === "user") seen.push(m.content);
+        return mock.createResponse(q);
+      },
+    };
+    const r = await createRun({
+      ...base,
+      goal: "Smoke-test the main pages and report any console errors.",
+      provider: spy,
+      host: await ChromiumTestHost.launch(),
+    });
+    sessionRef = r.session;
+    runtime = r.runtime;
+    expect(await r.runtime.run()).toBe("COMPLETED");
+    await r.dispose();
+    expect(
+      seen.some((c) => c.includes("while you were working") && c.includes("Also check the footer links.")),
+    ).toBe(true);
+    const events = await ctx.repos.events.list(r.run.id);
+    expect(events.some((e) => e.type === "user_message")).toBe(true);
+    expect(
+      events.some(
+        (e) =>
+          e.type === "assistant_message" &&
+          /Noted your message: Also check the footer/.test(JSON.stringify(e.payload)),
+      ),
+    ).toBe(true);
+  }, 180_000);
+});
+
+describe("limits wrap up instead of cutting the run off", () => {
+  it("a run that hits its step limit finishes with a coverage summary, and a follow-up reopens what it missed", async () => {
+    const { repos, credentials, project, env } = await setup("local");
+    const knowledge = new KnowledgeService(repos.knowledge, new Redactor());
+    const approvals: ApprovalRequest[] = [];
+    let sessionRef: import("@sqa/browser-runtime").BrowserSession | undefined;
+    const base = {
+      repos,
+      credentials,
+      dataDir: dir,
+      projectId: project.id,
+      environmentId: env.id,
+      providerConfigId: "mock",
+      providerLabel: "Deterministic mock (mock-sqa-1)",
+      system: SYSTEM_PROMPT,
+      human: human(() => sessionRef!, approvals),
+      fixtures: (c: { sandboxDir: string; environmentKind: string; destinationHost: () => string }) =>
+        new FixtureManager(repos.fixtures, {
+          projectId: project.id,
+          libraryDir: join(dir, "fixtures"),
+          sandboxDir: c.sandboxDir,
+          environmentKind: c.environmentKind,
+          destinationHost: c.destinationHost,
+        }),
+      knowledge: (k: string) => knowledge.retriever(project.id, k),
+      downloads: { analyze: (p: string, f: string, m: string) => analyzeFile(p, f, m) },
+      log: silentLogger,
+      appVersion: "test",
+    };
+    const updates: RunUpdate[] = [];
+    const first = await createRun({
+      ...base,
+      goal: "Test the complete login flow and give me a report.",
+      budgets: { maxSteps: 14, wrapUpTurns: 2 },
+      provider: new MockProvider(),
+      host: await ChromiumTestHost.launch(),
+      onUpdate: (_id, u) => updates.push(u),
+    });
+    sessionRef = first.session;
+    expect(await first.runtime.run()).toBe("COMPLETED");
+    await first.dispose();
+    const runId = first.run.id;
+    const events = await repos.events.list(runId);
+    expect(events.some((e) => e.type === "budget_exceeded")).toBe(true);
+    // The model was told to wrap up, and the chat ends with what was covered and what was not.
+    const last = updates.filter((u) => u.type === "message" && u.role === "assistant").at(-1);
+    expect(last?.type === "message" && last.text).toMatch(/Coverage: \d+ cases? — .*not tested/);
+    expect(last?.type === "message" && last.text).toMatch(/Send “continue”/);
+    const missed = (await repos.runs.detail(runId))!.cases.filter((c) => c.status === "NOT_TESTED").length;
+    expect(missed).toBeGreaterThan(0);
+
+    const second = await createRun({
+      ...base,
+      goal: "ignored for a follow-up",
+      resumeRunId: runId,
+      followUp: { text: "continue" },
+      provider: new MockProvider(),
+      host: await ChromiumTestHost.launch(),
+    });
+    sessionRef = second.session;
+    await second.runtime.run();
+    await second.dispose();
+    const reopened = (await repos.events.list(runId)).find((e) => e.type === "cases_reopened");
+    expect(reopened).toBeDefined();
+    expect((reopened!.payload as { count: number }).count).toBe(missed);
+    const json = JSON.parse(readFileSync(join(dir, "reports", runId, "report.json"), "utf8"));
+    expect(json.reconciliation.ok).toBe(true);
+  }, 180_000);
+});
+
+describe("general chat: answers, commands and web search, like a coding assistant", () => {
+  async function chat(
+    mode: string,
+    workspace: string,
+    h: HumanInterface = human(() => undefined as never, []),
+  ) {
+    const repos = createRepositories(storage.db);
+    const credentials = new MemoryCredentialStore();
+    const project = await repos.projects.create({ name: "Chat" });
+    // A general chat: no target site, any site allowed (what the app creates when the message names no address).
+    const env = await repos.projects.addEnvironment({
+      projectId: project.id,
+      name: "General chat",
+      baseUrl: "about:blank",
+      kind: "production",
+      allowedDomains: ["*"],
+      credentialRefs: {},
+      qaRecordPrefixes: [],
+      actionMode: mode,
+    });
+    const knowledge = new KnowledgeService(repos.knowledge, new Redactor());
+    const base = {
+      repos,
+      credentials,
+      dataDir: dir,
+      projectId: project.id,
+      environmentId: env.id,
+      providerConfigId: "mock",
+      providerLabel: "Deterministic mock (mock-sqa-1)",
+      system: SYSTEM_PROMPT,
+      workspace,
+      human: h,
+      fixtures: (c: { sandboxDir: string; environmentKind: string; destinationHost: () => string }) =>
+        new FixtureManager(repos.fixtures, {
+          projectId: project.id,
+          libraryDir: join(dir, "fixtures"),
+          sandboxDir: c.sandboxDir,
+          environmentKind: c.environmentKind,
+          destinationHost: c.destinationHost,
+        }),
+      knowledge: (k: string) => knowledge.retriever(project.id, k),
+      downloads: { analyze: (p: string, f: string, m: string) => analyzeFile(p, f, m) },
+      log: silentLogger,
+      appVersion: "test",
+    };
+    return { repos, base };
+  }
+
+  it("runs a command in the workspace, searches the web, answers in text, and continues with a follow-up", async () => {
+    demo = await startDemoTarget({ otp: false });
+    const workspace = mkdtempSync(join(tmpdir(), "sqa-chat-ws-"));
+    writeFileSync(join(workspace, "notes.txt"), "remember the milk\n");
+    // The demo's results page stands in for the search engine, so the test never touches the real web.
+    process.env.SQA_SEARCH_URL = `${demo.url}/search?q={q}`;
+    try {
+      const { repos, base } = await chat("autonomous", workspace);
+      const updates: RunUpdate[] = [];
+      const first = await createRun({
+        ...base,
+        goal: "What is in my notes? Run `cat notes.txt` and tell me.",
+        provider: new MockProvider(),
+        host: await ChromiumTestHost.launch(),
+        onUpdate: (_id, u) => updates.push(u),
+      });
+      expect(await first.runtime.run()).toBe("COMPLETED");
+      await first.dispose();
+      const detail = (await repos.runs.detail(first.run.id))!;
+      const cmd = detail.steps.find((s) => s.tool === "system_run_command")!;
+      // Auto mode: the command ran without asking, in the workspace.
+      expect(cmd.ok).toBe(true);
+      expect(cmd.policyDecision).toBe("allow");
+      expect(detail.cases).toHaveLength(0);
+      // The answer is the chat's reply and the run's summary, with no test coverage note.
+      const said = updates
+        .filter((u) => u.type === "message" && u.role === "assistant")
+        .map((u) => (u as { text: string }).text);
+      expect(said.some((t) => t.includes("remember the milk"))).toBe(true);
+      expect(detail.summary).toContain("remember the milk");
+      expect(detail.summary).not.toContain("Coverage");
+
+      // A follow-up in the same chat searches the web.
+      const second = await createRun({
+        ...base,
+        goal: "ignored for a follow-up",
+        resumeRunId: first.run.id,
+        followUp: { text: "Now search the web for help pages." },
+        provider: new MockProvider(),
+        host: await ChromiumTestHost.launch(),
+      });
+      expect(await second.runtime.run()).toBe("COMPLETED");
+      await second.dispose();
+      const after = (await repos.runs.detail(first.run.id))!;
+      const search = after.steps.find((s) => s.tool === "web_search")!;
+      expect(search.ok).toBe(true);
+      // Results came from the stand-in page, without its ad, and the answer links them.
+      expect(after.summary).toContain(`[Help pages for help pages](${demo.url}/help)`);
+      expect(after.summary).toContain(`(${demo.url}/login)`);
+      expect(after.summary).not.toContain("Sponsored");
+    } finally {
+      delete process.env.SQA_SEARCH_URL;
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it("read-only mode denies commands, and accept-changes asks before running one", async () => {
+    const workspace = mkdtempSync(join(tmpdir(), "sqa-chat-ws-"));
+    try {
+      const ro = await chat("read_only", workspace);
+      const r1 = await createRun({
+        ...ro.base,
+        goal: "Make a file: run `touch made.txt`",
+        provider: new MockProvider(),
+        host: await ChromiumTestHost.launch(),
+      });
+      expect(await r1.runtime.run()).toBe("COMPLETED");
+      await r1.dispose();
+      const d1 = (await ro.repos.runs.detail(r1.run.id))!;
+      expect(d1.steps.find((s) => s.tool === "system_run_command")!.policyDecision).toBe("deny");
+      expect(existsSync(join(workspace, "made.txt"))).toBe(false);
+
+      const approvals: ApprovalRequest[] = [];
+      const full = await chat(
+        "full",
+        workspace,
+        human(() => undefined as never, approvals),
+      );
+      const r2 = await createRun({
+        ...full.base,
+        goal: "Make a file: run `touch made.txt`",
+        provider: new MockProvider(),
+        host: await ChromiumTestHost.launch(),
+      });
+      expect(await r2.runtime.run()).toBe("COMPLETED");
+      await r2.dispose();
+      // The approval named the exact command, and the file exists only after it was allowed.
+      expect(approvals.map((a) => a.requestedAction)).toEqual(["run: touch made.txt"]);
+      expect(approvals[0]!.targetDomain).toBe("this computer");
+      expect(existsSync(join(workspace, "made.txt"))).toBe(true);
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  }, 120_000);
 });

@@ -54,8 +54,18 @@ export interface StartRunInput {
    * the event log, and the model is told whether the last data-changing action may have happened.
    */
   resumeRunId?: string;
+  /**
+   * Continue an ended run in the same chat: like a resume, but the model gets the user's new message (and files) and
+   * a fresh step budget. With `resumeRunId` set to that run.
+   */
+  followUp?: { text: string; attachments?: Attachment[] };
+  /** Action mode picked in the composer for this message; otherwise the run's (or the environment's) mode. */
+  actionMode?: ActionMode;
+  /** Folder for commands and files on the user's computer; omitted, the system tools are not offered. */
+  workspace?: string;
   /** Called once the browser session exists, before the run starts (e.g. to attach the UI). */
-  onSession?: (runId: string, session: BrowserSession) => void | Promise<void>;
+  /** The run's browser session, with the run's redactor for anything shown outside the run (e.g. notifications). */
+  onSession?: (runId: string, session: BrowserSession, redactor: Redactor) => void | Promise<void>;
 }
 
 /** Creates the run record, browser session, evidence store and runtime. Used by the desktop app and the tests. */
@@ -64,10 +74,13 @@ export async function createRun(input: StartRunInput) {
   const env = await input.repos.projects.environment(input.environmentId);
   if (!project || !env || env.projectId !== project.id) throw new Error("unknown project or environment");
   const cls = classifyEnvironment(env.baseUrl, env.kind as never);
-  const actionMode = ActionMode.catch("auto").parse(env.actionMode ?? "auto");
+  const restore = input.resumeRunId ? await loadRecoveryState(input.repos, input.resumeRunId) : undefined;
+  // A resumed run keeps the mode it ran with unless the user picked another one for this message.
+  const actionMode =
+    input.actionMode ??
+    ActionMode.catch("auto").parse((restore ? restore.detail.actionMode : env.actionMode) ?? "auto");
   const scope =
     input.scope ?? (project.defaultScope as ScopeProfile | null) ?? defaultScope(cls.effective, actionMode);
-  const restore = input.resumeRunId ? await loadRecoveryState(input.repos, input.resumeRunId) : undefined;
   if (restore && (restore.detail.projectId !== project.id || restore.detail.environmentId !== env.id))
     throw new Error("the run belongs to a different project or environment");
   const run = restore
@@ -82,8 +95,18 @@ export async function createRun(input: StartRunInput) {
         effectiveEnvironmentKind: cls.effective,
         actionMode,
       });
+  if (input.followUp && !restore) throw new Error("a follow-up needs the run it continues");
+  // An explicit mode lifts the read-only audit scope "auto" gives production, as it does for a new run.
+  const restoredScope = (restore?.detail.scope as ScopeProfile | undefined) ?? scope;
+  const runScope = restoredScope === "read_only_audit" && actionMode !== "auto" ? "standard" : restoredScope;
   if (restore)
-    await input.repos.runs.update(run.id, { endedAt: null, failureReason: null, state: "RECOVERING" });
+    await input.repos.runs.update(run.id, {
+      endedAt: null,
+      failureReason: null,
+      state: input.followUp ? "UNDERSTANDING_GOAL" : "RECOVERING",
+      actionMode,
+      scope: runScope,
+    });
   const runDir = join(input.dataDir, "runs", run.id);
   const redactor = new Redactor();
   const secretRefs = Object.keys(env.credentialRefs);
@@ -91,7 +114,7 @@ export async function createRun(input: StartRunInput) {
   for (const ref of Object.values(env.credentialRefs)) redactor.addSecret(await input.credentials.get(ref));
   const session = new BrowserSession({ host: input.host, downloadDir: join(runDir, "quarantine") });
   await session.start();
-  await input.onSession?.(run.id, session);
+  await input.onSession?.(run.id, session, redactor);
   const evidence = new EvidenceService(
     join(input.dataDir, "evidence"),
     run.id,
@@ -114,11 +137,7 @@ export async function createRun(input: StartRunInput) {
       allowedDomains,
     });
     const { run: d, assertions } = report;
-    const written = writeReports(
-      report,
-      join(input.dataDir, "reports", runId),
-      join(input.dataDir, "evidence", runId),
-    );
+    const written = writeReports(report, join(input.dataDir, "reports", runId));
     // Passed cases as a Playwright regression test, next to the reports.
     const regression = exportRegression({
       runId,
@@ -146,9 +165,8 @@ export async function createRun(input: StartRunInput) {
     projectId: project.id,
     goal: restore?.detail.goal ?? input.goal,
     attachments: input.attachments,
-    scope: (restore?.detail.scope as ScopeProfile | undefined) ?? scope,
-    // A resumed run keeps the mode it started with.
-    actionMode: restore ? ActionMode.catch("auto").parse(restore.detail.actionMode ?? "auto") : actionMode,
+    scope: runScope,
+    actionMode,
     environment: {
       name: env.name,
       kind: env.kind as never,
@@ -165,6 +183,7 @@ export async function createRun(input: StartRunInput) {
     // API and database tools are off unless the project enabled them.
     toolSettings: await input.repos.toolSettings.get(project.id),
     browser: session,
+    ...(input.workspace ? { workspace: input.workspace } : {}),
     evidence,
     repos: input.repos,
     redactor,
@@ -183,6 +202,14 @@ export async function createRun(input: StartRunInput) {
     onUpdate: (u) => input.onUpdate?.(run.id, u),
     generateReport,
     restore,
+    ...(input.followUp && restore
+      ? {
+          followUp: {
+            ...input.followUp,
+            usage: { inputTokens: restore.detail.inputTokens, outputTokens: restore.detail.outputTokens },
+          },
+        }
+      : {}),
   });
 
   return {

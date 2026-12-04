@@ -9,7 +9,11 @@ export type ToolCategory =
   | "control"
   | "knowledge"
   | "api"
-  | "quality";
+  | "quality"
+  /** Web search and page reading, outside the target's browser. */
+  | "web"
+  /** Shell commands and files on the user's computer. */
+  | "system";
 
 export type ApprovalBehavior =
   /** The policy engine decides from risk and environment. */

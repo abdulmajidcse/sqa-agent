@@ -11,6 +11,7 @@ export * from "./models";
 export * from "./normalize";
 export * from "./openai";
 export * from "./prompt";
+export * from "./transcribe";
 
 /** Builds a provider from configuration. The API key is resolved by the caller from the credential store. */
 export function createProvider(config: ProviderConfig, apiKey: string | undefined): ModelProvider {

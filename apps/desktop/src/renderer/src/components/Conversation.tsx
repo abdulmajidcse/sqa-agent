@@ -13,20 +13,27 @@ import {
   Tooltip,
   UnstyledButton,
 } from "@mantine/core";
+import { notifications } from "@mantine/notifications";
 import {
   IconArrowUp,
   IconBolt,
   IconClipboardCheck,
+  IconFileTypeDocx,
+  IconFileTypePdf,
+  IconMarkdown,
+  IconMessagePlus,
   IconPaperclip,
   IconPlayerStop,
+  IconReportAnalytics,
   IconRoute,
   IconShieldLock,
   IconSparkles,
+  IconWorld,
 } from "@tabler/icons-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { MAX_ATTACHMENTS, MAX_GOAL_LENGTH } from "../../../shared/channels";
 import { call } from "../api";
-import { type FeedItem, useStore } from "../store";
+import { type FeedItem, type UserTab, useStore } from "../store";
 import {
   AttachButton,
   AttachmentChips,
@@ -36,14 +43,20 @@ import {
   type PickedFile,
   useMentions,
 } from "./Attachments";
+import { CredentialsForm } from "./CredentialsForm";
 import { ErrorBoundary } from "./ErrorBoundary";
+import { Markdown } from "./Markdown";
 import { ModelMenu } from "./ModelMenu";
+import { ModeMenu, useMode } from "./ModeMenu";
 import { duration, GROUP_COLOR, STATE_LABEL, toolMeta } from "./ui";
+import { VoiceDictation } from "./VoiceDictation";
+import { WorkspaceMenu } from "./WorkspaceMenu";
 
 const SUGGESTIONS = [
-  { icon: IconShieldLock, text: "Test the complete login flow and give me a report." },
-  { icon: IconRoute, text: "Discover and test the order flow." },
+  { icon: IconShieldLock, text: "Test the complete login flow of https://… and give me a report." },
   { icon: IconClipboardCheck, text: "Smoke-test the main pages and report any console or network errors." },
+  { icon: IconRoute, text: "Find the failing tests in this folder and fix them." },
+  { icon: IconWorld, text: "Search the web for the latest release notes and summarise them." },
 ];
 
 type ToolItem = Extract<FeedItem, { kind: "tool" }>;
@@ -107,12 +120,22 @@ function ToolRow({ item }: { item: ToolItem }) {
   );
 }
 
+/** Links in answers open as a tab in the user's browser pane, never in the app window. */
+function openLink(url: string) {
+  const { projectId, set } = useStore.getState();
+  call<UserTab[]>("browser:newTab", { projectId, address: url }).then(
+    (tabs) => set({ browserTabs: tabs }),
+    () => undefined,
+  );
+}
+
 function Message({ role, text, attachments }: { role: string; text: string; attachments?: string[] }) {
   if (role === "user")
     return (
       <Stack gap={4} align="flex-end" my={6} className="rise">
         <div
           className="selectable"
+          data-testid="user-message"
           style={{
             maxWidth: "85%",
             padding: "8px 12px",
@@ -148,9 +171,9 @@ function Message({ role, text, attachments }: { role: string; text: string; atta
       >
         <IconSparkles size={13} />
       </div>
-      <Text size="sm" className="selectable" style={{ whiteSpace: "pre-wrap" }} lh={1.5}>
-        {text}
-      </Text>
+      <div style={{ minWidth: 0, flex: 1 }} data-testid="assistant-message">
+        <Markdown text={text} onLink={openLink} />
+      </div>
     </Group>
   );
 }
@@ -195,6 +218,122 @@ function EventLine({ event, payload }: { event: string; payload: unknown }) {
   );
 }
 
+interface ReportSummary {
+  cases: { status: string | null }[];
+  summary: string | null;
+  reports: { format: string }[];
+}
+
+/**
+ * The report, handed over in the chat when a run ends, like a file a desktop assistant gives back: the outcome, case
+ * totals, and buttons to save it as PDF, Word or Markdown, or open the HTML report.
+ */
+function ReportCard({ runId }: { runId: string }) {
+  const [d, setD] = useState<ReportSummary | null>(null);
+  const [saving, setSaving] = useState<string | null>(null);
+  useEffect(() => {
+    call<ReportSummary>("runs:detail", { runId }).then(setD, () => setD(null));
+  }, [runId]);
+  // A general chat (an answer, no test cases) has nothing to report.
+  if (!d || d.cases.length === 0) return null;
+  const totals = new Map<string, number>();
+  for (const c of d.cases)
+    totals.set(c.status ?? "NOT_TESTED", (totals.get(c.status ?? "NOT_TESTED") ?? 0) + 1);
+  const save = async (format: "pdf" | "docx" | "md") => {
+    setSaving(format);
+    try {
+      const r = await call<{ saved: boolean; name?: string }>("reports:export", { runId, format });
+      if (r.saved) notifications.show({ title: "Report saved", message: r.name, color: "teal" });
+    } catch (e) {
+      notifications.show({
+        title: "Could not save the report",
+        message: (e as Error).message.replace(/^Error invoking remote method '[^']+': (Error: )?/, ""),
+        color: "red",
+      });
+    } finally {
+      setSaving(null);
+    }
+  };
+  const COLOR: Record<string, string> = {
+    PASS: "teal",
+    FAIL: "red",
+    BLOCKED: "orange",
+    SKIPPED: "gray",
+    NOT_TESTED: "gray",
+  };
+  return (
+    <div
+      className="rise"
+      data-testid="chat-report"
+      style={{
+        margin: "8px 0 8px 30px",
+        border: "1px solid var(--app-border)",
+        borderRadius: 12,
+        padding: 12,
+        background: "var(--app-surface)",
+      }}
+    >
+      <Group gap={8} mb={6} wrap="nowrap">
+        <IconReportAnalytics size={16} color="var(--mantine-color-indigo-6)" />
+        <Text size="sm" fw={600}>
+          Test report
+        </Text>
+        <Text size="xs" c="var(--app-text-3)">
+          {d.cases.length} case{d.cases.length === 1 ? "" : "s"}
+        </Text>
+      </Group>
+      {totals.size > 0 && (
+        <Group gap={4} mb={8}>
+          {[...totals].map(([k, n]) => (
+            <Badge key={k} size="sm" variant="light" color={COLOR[k] ?? "gray"}>
+              {n} {k.replace("_", " ").toLowerCase()}
+            </Badge>
+          ))}
+        </Group>
+      )}
+      <Group gap={6}>
+        <Button
+          size="compact-xs"
+          variant="light"
+          leftSection={<IconFileTypePdf size={14} />}
+          loading={saving === "pdf"}
+          onClick={() => save("pdf")}
+        >
+          PDF
+        </Button>
+        <Button
+          size="compact-xs"
+          variant="light"
+          leftSection={<IconFileTypeDocx size={14} />}
+          loading={saving === "docx"}
+          onClick={() => save("docx")}
+        >
+          Word
+        </Button>
+        <Button
+          size="compact-xs"
+          variant="light"
+          leftSection={<IconMarkdown size={14} />}
+          loading={saving === "md"}
+          onClick={() => save("md")}
+        >
+          Markdown
+        </Button>
+        {d.reports.some((r) => r.format === "html") && (
+          <Button
+            size="compact-xs"
+            variant="subtle"
+            color="gray"
+            onClick={() => call("reports:open", { runId, format: "html" })}
+          >
+            Open HTML
+          </Button>
+        )}
+      </Group>
+    </div>
+  );
+}
+
 /** Plan-bookkeeping calls (create case, start case…) are hidden by default once they succeed. */
 const isBookkeeping = (f: FeedItem) =>
   f.kind === "tool" && toolMeta(f.tool).group === "plan" && f.status === "ok";
@@ -212,14 +351,16 @@ export interface StartExtras {
 /** Goal composer and the live activity feed. */
 export function Conversation({
   onStart,
+  onNewChat,
   onManageModels,
 }: {
   onStart: (goal: string, extra?: StartExtras) => Promise<void>;
+  onNewChat: () => void;
   onManageModels: () => void;
 }) {
   const run = useStore((s) => s.run);
-  const environments = useStore((s) => s.environments);
   const projectId = useStore((s) => s.projectId);
+  const { cycle } = useMode();
   const [goal, setGoal] = useState("");
   const [files, setFiles] = useState<PickedFile[]>([]);
   const [docs, setDocs] = useState<MentionedDoc[]>([]);
@@ -246,6 +387,7 @@ export function Conversation({
     setGoal,
     caret: () => input.current?.selectionStart ?? goal.length,
     onMention: (d) => setDocs((cur) => (cur.some((x) => x.id === d.id) ? cur : [...cur, d])),
+    onFile: (f) => attach([f]),
   });
 
   const attach = (picked: PickedFile[]) =>
@@ -264,8 +406,10 @@ export function Conversation({
     addFiles(list).then(attach, notifyAttachError);
   };
 
+  const waiting = active && !!run.userInput;
+  const minLength = run ? 1 : 3;
   const start = async (text = goal) => {
-    if (text.trim().length < 3 || active) return;
+    if (text.trim().length < minLength || busy) return;
     setBusy(true);
     setError(null);
     try {
@@ -302,6 +446,13 @@ export function Conversation({
           </Badge>
         )}
         <div style={{ flex: 1 }} />
+        {run && (
+          <Tooltip label="New chat (⌘⇧O). Running chats keep going.">
+            <ActionIcon size="sm" variant="subtle" color="gray" aria-label="New chat" onClick={onNewChat}>
+              <IconMessagePlus size={15} />
+            </ActionIcon>
+          </Tooltip>
+        )}
         {run && hiddenCount > 0 && (
           <Button size="compact-xs" variant="subtle" color="gray" onClick={() => setShowAll((v) => !v)}>
             {showAll ? "Hide bookkeeping" : `+${hiddenCount} bookkeeping`}
@@ -323,12 +474,13 @@ export function Conversation({
               <Group gap={8} mb={6}>
                 <IconBolt size={18} color="var(--mantine-color-indigo-6)" />
                 <Text fw={650} size="lg">
-                  What should I test?
+                  What can I do for you?
                 </Text>
               </Group>
               <Text size="sm" c="var(--app-text-3)" lh={1.55}>
-                I explore your app in the browser, plan cases, run them with evidence, ask before anything
-                risky, and hand the browser to you for codes and CAPTCHAs.
+                Ask anything. I can search the web, run commands and edit code in your working folder, and
+                test a site you name: I explore it in the browser, run cases with evidence and hand the
+                browser to you for codes and CAPTCHAs. The mode decides what I may do without asking.
               </Text>
             </div>
             <Stack gap={6}>
@@ -337,13 +489,11 @@ export function Conversation({
                 <UnstyledButton
                   key={s.text}
                   onClick={() => setGoal(s.text)}
-                  disabled={!environments.length}
                   style={{
                     padding: "10px 12px",
                     borderRadius: 10,
                     border: "1px solid var(--app-border)",
                     background: "var(--app-surface)",
-                    opacity: environments.length ? 1 : 0.5,
                   }}
                 >
                   <Group gap={10} wrap="nowrap">
@@ -366,6 +516,8 @@ export function Conversation({
                   text={item.text}
                   attachments={item.attachments}
                 />
+              ) : item.kind === "event" && item.event === "report_generated" ? (
+                <ReportCard key={`r${item.at}`} runId={run.runId} />
               ) : (
                 <EventLine key={`e${item.at}-${item.event}`} event={item.event} payload={item.payload} />
               ),
@@ -374,6 +526,9 @@ export function Conversation({
         )}
       </ScrollArea>
       <div style={{ padding: 10, borderTop: "1px solid var(--app-border)" }}>
+        {active && run.userInput?.kind === "credentials" && (
+          <CredentialsForm runId={run.runId} prompt={run.userInput.prompt} />
+        )}
         {error && (
           <Text size="xs" c="red" mb={6} data-testid="start-error">
             {error}
@@ -384,14 +539,13 @@ export function Conversation({
           data-testid="composer"
           data-dragging={dragging || undefined}
           onDragOver={(e) => {
-            if (active || !environments.length || !e.dataTransfer.types.includes("Files")) return;
+            if (!e.dataTransfer.types.includes("Files")) return;
             e.preventDefault();
             setDragging(true);
           }}
           onDragLeave={() => setDragging(false)}
           onDrop={(e) => {
             setDragging(false);
-            if (active || !environments.length) return;
             e.preventDefault();
             attachLocal([...e.dataTransfer.files]);
           }}
@@ -427,13 +581,13 @@ export function Conversation({
                   ref={input}
                   aria-label="Goal"
                   placeholder={
-                    active
-                      ? "The agent is working…"
-                      : environments.length
-                        ? "Describe what to test… (@ to mention a project document)"
-                        : projectId
-                          ? "Add a target URL to the project first"
-                          : "Create a project first"
+                    waiting
+                      ? "Reply to the agent, or paste the one-time code…"
+                      : active
+                        ? "Add to the task while the agent works…"
+                        : run
+                          ? "Ask a follow-up in this chat…"
+                          : "Describe what to test, with the site's address… (@ to mention a file)"
                   }
                   value={goal}
                   maxLength={MAX_GOAL_LENGTH}
@@ -449,7 +603,13 @@ export function Conversation({
                   }}
                   onKeyDown={(e) => {
                     if (mentions.onKeyDown(e)) return;
-                    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                    if (e.key === "Tab" && e.shiftKey) {
+                      e.preventDefault();
+                      cycle();
+                      return;
+                    }
+                    // Enter sends, Shift+Enter adds a line (not while an input method is composing).
+                    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                       e.preventDefault();
                       void start();
                     }
@@ -457,7 +617,6 @@ export function Conversation({
                   autosize
                   minRows={1}
                   maxRows={12}
-                  disabled={active || !environments.length}
                   variant="unstyled"
                   style={{ flex: 1 }}
                   styles={{ input: { padding: "4px 8px", fontSize: 14 } }}
@@ -465,7 +624,7 @@ export function Conversation({
               </Combobox.Target>
               {mentions.dropdown}
             </Combobox>
-            {active ? (
+            {active && goal.trim().length < minLength ? (
               <Tooltip label="Stop the run. Unfinished cases are recorded as not tested.">
                 <ActionIcon
                   size={32}
@@ -482,7 +641,8 @@ export function Conversation({
               <Tooltip
                 label={
                   <>
-                    Start run <Kbd>⌘</Kbd> <Kbd>Enter</Kbd>
+                    {active ? "Send to the agent" : run ? "Send follow-up" : "Start run"} <Kbd>Enter</Kbd> ·
+                    new line <Kbd>⇧</Kbd> <Kbd>Enter</Kbd>
                   </>
                 }
               >
@@ -490,9 +650,9 @@ export function Conversation({
                   size={32}
                   radius="xl"
                   variant="filled"
-                  aria-label="Start run"
+                  aria-label={active ? "Send message" : run ? "Send follow-up" : "Start run"}
                   loading={busy}
-                  disabled={goal.trim().length < 3 || !environments.length}
+                  disabled={goal.trim().length < minLength}
                   onClick={() => start()}
                 >
                   <IconArrowUp size={17} stroke={2.4} />
@@ -501,7 +661,9 @@ export function Conversation({
             )}
           </div>
           <Group gap={4} pl={4} pt={2}>
-            <AttachButton disabled={active || !environments.length} onPicked={attach} />
+            <AttachButton onPicked={attach} />
+            <ModeMenu />
+            <WorkspaceMenu />
             <ErrorBoundary label="Model menu">
               <ModelMenu disabled={active} onManage={onManageModels} />
             </ErrorBoundary>
@@ -511,6 +673,15 @@ export function Conversation({
                 {goal.length.toLocaleString()} / {MAX_GOAL_LENGTH.toLocaleString()}
               </Text>
             )}
+            <VoiceDictation
+              onText={(text) => {
+                // Dictation adds to what is typed; the user reviews it before sending.
+                setGoal((cur) =>
+                  (cur.trim() ? `${cur.replace(/\s+$/, "")} ${text}` : text).slice(0, MAX_GOAL_LENGTH),
+                );
+                input.current?.focus();
+              }}
+            />
           </Group>
         </div>
       </div>

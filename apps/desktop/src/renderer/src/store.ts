@@ -1,5 +1,6 @@
-import type { Controller } from "@sqa/shared";
+import type { ActionMode, Controller } from "@sqa/shared";
 import { create } from "zustand";
+import { NO_PROJECT_ID } from "../../shared/channels";
 import type { ApprovalRequest, RunUpdate, UserInputRequest } from "./api";
 
 export interface Project {
@@ -33,7 +34,7 @@ export type FeedItem =
       role: "assistant" | "system" | "user";
       text: string;
       at: number;
-      /** Names of files and documents sent with the goal. */
+      /** Names of files and documents sent with the message. */
       attachments?: string[];
     }
   | {
@@ -57,6 +58,46 @@ export interface Tab {
   active: boolean;
 }
 
+/** A tab of the user's own browser (`browser:*`), shown when no running chat is on screen. */
+export interface UserTab extends Tab {
+  loading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  error?: string;
+}
+
+const MODE_KEY = "sqa.mode";
+const savedMode = (): ActionMode => {
+  try {
+    const m = localStorage.getItem(MODE_KEY);
+    if (m === "autonomous" || m === "full" || m === "ask" || m === "read_only" || m === "auto") return m;
+  } catch {}
+  return "autonomous";
+};
+const BROWSER_KEY = "sqa.browserOpen";
+const savedBrowserOpen = () => {
+  try {
+    return localStorage.getItem(BROWSER_KEY) === "1";
+  } catch {
+    return false;
+  }
+};
+export const rememberBrowserOpen = (open: boolean) => {
+  try {
+    localStorage.setItem(BROWSER_KEY, open ? "1" : "0");
+  } catch {}
+};
+
+/** Whether a page address means the agent is working on a site the user would want to watch. */
+export const isSiteUrl = (url: string) => /^https?:\/\//i.test(url);
+
+export const rememberMode = (m: ActionMode) => {
+  try {
+    localStorage.setItem(MODE_KEY, m);
+  } catch {}
+};
+
+/** One chat: a run and its conversation. Several can be live at once. */
 export interface LiveRun {
   runId: string;
   goal: string;
@@ -74,48 +115,120 @@ export interface LiveRun {
   tabs: Tab[];
 }
 
+/** The chat history the main process rebuilds from a run's event log (`runs:chat`). */
+export interface ChatHistory {
+  runId: string;
+  goal: string;
+  state: string;
+  finished: boolean;
+  startedAt: number;
+  endedAt: number | null;
+  usage: LiveRun["usage"];
+  items: FeedItem[];
+}
+
 interface Store {
   projects: Project[];
-  projectId: string | null;
+  /** The project on screen; `NO_PROJECT_ID` for chats and browsing without a project. */
+  projectId: string;
   environments: Environment[];
   providers: Provider[];
-  /** Provider and model the next run uses, picked in the composer. The model defaults to the provider's saved one. */
+  /** Provider and model the next message uses, picked in the composer. The model defaults to the provider's saved one. */
   selection: { providerId: string; model: string } | null;
+  /** Mode the next message runs in, picked in the composer (Auto: no approvals). */
+  mode: ActionMode;
+  /** The user's own browser tabs for the current project. */
+  browserTabs: UserTab[];
+  /**
+   * Whether the browser pane is shown. Hidden by default (remembered); it opens by itself when a chat starts working
+   * on a site or hands the user control, never for a chat that only talks.
+   */
+  browserOpen: boolean;
+  /** Chats loaded in this window, by run id. */
+  chats: Record<string, LiveRun>;
+  /** The chat on screen (`chats[viewRunId]`), or null for a new chat. */
   run: LiveRun | null;
-  /** Run shown in the detail panels (the live one, or one picked from history). */
+  /** Run shown in the chat and detail panels; null is a new, empty chat. */
   viewRunId: string | null;
   selectedCaseId: string | null;
-  set(patch: Partial<Store>): void;
-  startLive(runId: string, goal: string, attachments?: string[]): void;
+  set(patch: Partial<Omit<Store, "run" | "chats">>): void;
+  /** A run that just started (or continued): shows it, keeping its earlier conversation if it was loaded. */
+  startLive(runId: string, goal: string, attachments?: string[], history?: ChatHistory): void;
+  /** Loads an ended or running chat's conversation from the main process and shows it. */
+  openChat(history: ChatHistory): void;
   apply(runId: string, u: RunUpdate): void;
 }
 
 const MAX_FEED = 2000;
-/** Updates that arrive before runs:start returns are kept until the renderer knows the run id. */
+/** Updates that arrive before the renderer knows the chat (runs:start has not returned yet). */
 const early = new Map<string, RunUpdate[]>();
 
-export const useStore = create<Store>((set, get) => ({
-  projects: [],
-  projectId: null,
-  environments: [],
-  providers: [],
-  selection: null,
-  run: null,
-  viewRunId: null,
-  selectedCaseId: null,
-  set: (patch) => set(patch),
-  startLive: (runId, goal, attachments) => {
-    set({
-      viewRunId: runId,
-      selectedCaseId: null,
-      run: {
-        runId,
-        goal,
+const blank = (runId: string, goal: string): LiveRun => ({
+  runId,
+  goal,
+  state: "UNDERSTANDING_GOAL",
+  controller: "ai",
+  approval: null,
+  userInput: null,
+  feed: [],
+  usage: { inputTokens: 0, outputTokens: 0, steps: 0 },
+  planVersion: 0,
+  finished: false,
+  startedAt: Date.now(),
+  endedAt: null,
+  url: "",
+  tabs: [],
+});
+
+const fromHistory = (h: ChatHistory): LiveRun => ({
+  ...blank(h.runId, h.goal),
+  state: h.state,
+  feed: h.items,
+  usage: h.usage,
+  finished: h.finished,
+  startedAt: h.startedAt,
+  endedAt: h.endedAt,
+});
+
+export const useStore = create<Store>((set, get) => {
+  /** Writes chats and keeps `run` pointing at the chat on screen. */
+  const put = (chats: Record<string, LiveRun>, viewRunId = get().viewRunId) =>
+    set({ chats, viewRunId, run: viewRunId ? (chats[viewRunId] ?? null) : null });
+
+  return {
+    projects: [],
+    projectId: NO_PROJECT_ID,
+    environments: [],
+    providers: [],
+    selection: null,
+    mode: savedMode(),
+    browserTabs: [],
+    browserOpen: savedBrowserOpen(),
+    chats: {},
+    run: null,
+    viewRunId: null,
+    selectedCaseId: null,
+    set: (patch) => {
+      set(patch);
+      if ("viewRunId" in patch) put(get().chats, patch.viewRunId ?? null);
+    },
+    startLive: (runId, goal, attachments, history) => {
+      const prev = history ? fromHistory(history) : get().chats[runId];
+      const chat: LiveRun = {
+        ...(prev ?? blank(runId, goal)),
         state: "UNDERSTANDING_GOAL",
         controller: "ai",
         approval: null,
         userInput: null,
-        feed: [
+        finished: false,
+        endedAt: null,
+        url: "",
+        tabs: [],
+      };
+      // An empty goal (a resumed run) adds no message.
+      if (goal)
+        chat.feed = [
+          ...chat.feed,
           {
             kind: "message",
             role: "user",
@@ -123,96 +236,103 @@ export const useStore = create<Store>((set, get) => ({
             at: Date.now(),
             ...(attachments?.length ? { attachments } : {}),
           },
-        ],
-        usage: { inputTokens: 0, outputTokens: 0, steps: 0 },
-        planVersion: 0,
-        finished: false,
-        startedAt: Date.now(),
-        endedAt: null,
-        url: "",
-        tabs: [],
-      },
-    });
-    for (const u of early.get(runId) ?? []) get().apply(runId, u);
-    early.clear();
-  },
-  apply: (runId, u) => {
-    const run = get().run;
-    if (!run || run.runId !== runId) {
-      if (!run || run.finished) early.set(runId, [...(early.get(runId) ?? []), u].slice(-500));
-      return;
-    }
-    const next: LiveRun = { ...run };
-    const push = (item: FeedItem) => {
-      next.feed = [...run.feed, item].slice(-MAX_FEED);
-    };
-    switch (u.type) {
-      case "state":
-        next.state = u.state;
-        break;
-      case "controller":
-        next.controller = u.controller;
-        break;
-      case "message":
-        push({ kind: "message", role: u.role, text: u.text, at: Date.now() });
-        break;
-      case "tool": {
-        const idx = run.feed.findIndex((f) => f.kind === "tool" && f.stepId === u.stepId);
-        const item: FeedItem = {
-          kind: "tool",
-          stepId: u.stepId,
-          seq: u.seq,
-          tool: u.tool,
-          target: u.target,
-          status: u.status,
-          reason: u.reason,
-          error: u.error,
-          durationMs: u.durationMs,
-          at: Date.now(),
-        };
-        if (idx >= 0) {
-          next.feed = [...run.feed];
-          const prev = next.feed[idx] as Extract<FeedItem, { kind: "tool" }>;
-          next.feed[idx] = {
-            ...item,
-            reason: item.reason ?? prev.reason,
-            target: item.target ?? prev.target,
-            at: prev.at,
-          };
-        } else push(item);
-        if (u.status !== "running") next.planVersion++;
-        break;
+        ];
+      set({ selectedCaseId: null });
+      put({ ...get().chats, [runId]: chat }, runId);
+      for (const u of early.get(runId) ?? []) get().apply(runId, u);
+      early.delete(runId);
+    },
+    openChat: (history) => {
+      // A live chat keeps its in-memory state (approvals, tabs); only ended ones are rebuilt from history.
+      const live = get().chats[history.runId];
+      const chat = live && !live.finished ? live : fromHistory(history);
+      set({ selectedCaseId: null });
+      put({ ...get().chats, [history.runId]: chat }, history.runId);
+    },
+    apply: (runId, u) => {
+      const run = get().chats[runId];
+      if (!run) {
+        early.set(runId, [...(early.get(runId) ?? []), u].slice(-500));
+        return;
       }
-      case "approval":
-        next.approval = u.request;
-        break;
-      case "user_input":
-        next.userInput = u.request;
-        break;
-      case "plan":
-        next.planVersion++;
-        break;
-      case "usage":
-        next.usage = { inputTokens: u.inputTokens, outputTokens: u.outputTokens, steps: u.steps };
-        break;
-      case "event":
-        if (u.event === "navigated") {
-          next.url = (u.payload as { url: string }).url;
+      const next: LiveRun = { ...run };
+      const push = (item: FeedItem) => {
+        next.feed = [...run.feed, item].slice(-MAX_FEED);
+      };
+      switch (u.type) {
+        case "state":
+          next.state = u.state;
+          break;
+        case "controller":
+          next.controller = u.controller;
+          if (u.controller === "user" && get().viewRunId === runId) set({ browserOpen: true });
+          break;
+        case "message":
+          push({ kind: "message", role: u.role, text: u.text, at: Date.now() });
+          break;
+        case "tool": {
+          const idx = run.feed.findIndex((f) => f.kind === "tool" && f.stepId === u.stepId);
+          const item: FeedItem = {
+            kind: "tool",
+            stepId: u.stepId,
+            seq: u.seq,
+            tool: u.tool,
+            target: u.target,
+            status: u.status,
+            reason: u.reason,
+            error: u.error,
+            durationMs: u.durationMs,
+            at: Date.now(),
+          };
+          if (idx >= 0) {
+            next.feed = [...run.feed];
+            const prev = next.feed[idx] as Extract<FeedItem, { kind: "tool" }>;
+            next.feed[idx] = {
+              ...item,
+              reason: item.reason ?? prev.reason,
+              target: item.target ?? prev.target,
+              at: prev.at,
+            };
+          } else push(item);
+          if (u.status !== "running") next.planVersion++;
           break;
         }
-        if (u.event === "tabs") {
-          next.tabs = (u.payload as { tabs: Tab[] }).tabs;
-          next.url = next.tabs.find((t) => t.active)?.url ?? next.url;
+        case "approval":
+          next.approval = u.request;
           break;
-        }
-        if (u.event === "run_finished") {
-          next.finished = true;
-          next.endedAt = Date.now();
+        case "user_input":
+          next.userInput = u.request;
+          break;
+        case "plan":
           next.planVersion++;
-        }
-        push({ kind: "event", event: u.event, payload: u.payload, at: Date.now() });
-        break;
-    }
-    set({ run: next });
-  },
-}));
+          break;
+        case "usage":
+          next.usage = { inputTokens: u.inputTokens, outputTokens: u.outputTokens, steps: u.steps };
+          break;
+        case "event":
+          if (u.event === "navigated") {
+            next.url = (u.payload as { url: string }).url;
+            // The first page of a site in the chat on screen opens the browser so the user can watch.
+            if (isSiteUrl(next.url) && !isSiteUrl(run.url) && get().viewRunId === runId)
+              set({ browserOpen: true });
+            break;
+          }
+          if (u.event === "tabs") {
+            next.tabs = (u.payload as { tabs: Tab[] }).tabs;
+            next.url = next.tabs.find((t) => t.active)?.url ?? next.url;
+            break;
+          }
+          if (u.event === "run_finished") {
+            next.finished = true;
+            next.endedAt = Date.now();
+            next.planVersion++;
+            next.approval = null;
+            next.userInput = null;
+          }
+          push({ kind: "event", event: u.event, payload: u.payload, at: Date.now() });
+          break;
+      }
+      put({ ...get().chats, [runId]: next });
+    },
+  };
+});

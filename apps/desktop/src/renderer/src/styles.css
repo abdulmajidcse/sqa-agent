@@ -224,3 +224,310 @@ pre {
   object-fit: cover;
   object-position: top;
 }
+
+/* Browser chrome: tab strip, toolbar and address bar, like a desktop browser. */
+.tab-strip {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 36px;
+  padding: 4px 6px 0;
+  background: var(--app-surface-2);
+  border-bottom: 1px solid var(--app-border);
+  overflow-x: auto;
+  flex-shrink: 0;
+}
+.tab-strip::-webkit-scrollbar {
+  height: 0;
+}
+.browser-tab {
+  display: flex;
+  align-items: center;
+  height: 28px;
+  min-width: 0;
+  flex: 0 1 200px;
+  border-radius: 8px 8px 0 0;
+  color: var(--app-text-2);
+  transition: background 120ms ease;
+}
+.browser-tab:hover {
+  background: color-mix(in srgb, var(--app-surface) 55%, transparent);
+}
+.browser-tab[data-active] {
+  background: var(--app-surface);
+  color: var(--app-text);
+  box-shadow:
+    0 -1px 0 var(--app-border) inset,
+    1px 0 0 var(--app-border),
+    -1px 0 0 var(--app-border);
+  margin-bottom: -1px;
+  height: 29px;
+}
+.browser-tab-main {
+  all: unset;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+  height: 100%;
+  padding: 0 4px 0 10px;
+  font-size: 12px;
+  cursor: default;
+}
+.browser-tab-main:focus-visible {
+  outline: 2px solid var(--mantine-color-indigo-5);
+  border-radius: 6px;
+}
+.browser-tab-title {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.browser-tab-close {
+  all: unset;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  margin-right: 6px;
+  border-radius: 5px;
+  color: var(--app-text-3);
+  opacity: 0;
+  flex-shrink: 0;
+}
+.browser-tab:hover .browser-tab-close,
+.browser-tab[data-active] .browser-tab-close,
+.browser-tab-close:focus-visible {
+  opacity: 1;
+}
+.browser-tab-close:hover {
+  background: var(--app-surface-2);
+  color: var(--app-text);
+}
+.browser-toolbar {
+  gap: 8px;
+  padding: 0 8px;
+}
+.address-bar {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  border-radius: 999px;
+  background: var(--app-surface-2);
+  border: 1px solid transparent;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 12px;
+  /* No background transition: the theme switch must not leave a light bar behind dark text. */
+  transition:
+    border-color 120ms ease,
+    box-shadow 120ms ease;
+}
+.address-bar[data-editable]:hover {
+  border-color: var(--app-border-strong);
+}
+.address-bar:focus-within {
+  background: var(--app-surface);
+  border-color: var(--mantine-color-indigo-5);
+  box-shadow: 0 0 0 3px var(--app-accent-soft);
+}
+.address-input {
+  all: unset;
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--app-text);
+}
+.address-input::placeholder {
+  color: var(--app-text-3);
+}
+.takeover-banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  background: var(--mantine-color-yellow-light);
+  border-bottom: 1px solid var(--app-border);
+}
+.empty-icon {
+  width: 44px;
+  height: 44px;
+  margin: 0 auto;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  background: var(--app-surface);
+  border: 1px solid var(--app-border);
+  box-shadow: var(--app-shadow);
+  color: var(--app-text-3);
+}
+.page-error {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  text-align: center;
+  gap: 4px;
+  padding: 24px;
+}
+
+/* Settings: a quiet vertical nav with aligned icons and labels. */
+.settings-nav {
+  width: 168px;
+  gap: 2px;
+  padding-right: 12px;
+  border-right: 1px solid var(--app-border);
+  align-self: stretch;
+}
+.settings-tab {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 10px;
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--app-text-2);
+  transition:
+    background 120ms ease,
+    color 120ms ease;
+}
+.settings-tab .mantine-Tabs-tabSection {
+  margin: 0;
+  width: 16px;
+  display: grid;
+  place-items: center;
+}
+.settings-tab .mantine-Tabs-tabLabel {
+  flex: 0 1 auto;
+  text-align: left;
+}
+.settings-tab:hover {
+  background: var(--app-surface-2);
+  color: var(--app-text);
+}
+.settings-tab[data-active] {
+  background: var(--app-accent-soft);
+  color: var(--mantine-color-indigo-7);
+  font-weight: 600;
+}
+[data-mantine-color-scheme="dark"] .settings-tab[data-active] {
+  color: var(--mantine-color-indigo-3);
+}
+.settings-panel {
+  padding-left: 20px;
+  min-width: 0;
+  flex: 1;
+}
+
+/* Mode menu and the credentials request. */
+.mode-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  background: var(--mantine-color-gray-light);
+  color: var(--mantine-color-gray-light-color);
+}
+.mode-icon[data-color="indigo"] {
+  background: var(--mantine-color-indigo-light);
+  color: var(--mantine-color-indigo-light-color);
+}
+.mode-icon[data-color="teal"] {
+  background: var(--mantine-color-teal-light);
+  color: var(--mantine-color-teal-light-color);
+}
+.mode-icon[data-color="yellow"] {
+  background: var(--mantine-color-yellow-light);
+  color: var(--mantine-color-yellow-light-color);
+}
+.credentials-card {
+  margin-bottom: 8px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--mantine-color-yellow-outline);
+  background: color-mix(in srgb, var(--mantine-color-yellow-light) 60%, var(--app-surface));
+}
+.site-card {
+  margin: 10px 10px 4px;
+  padding: 8px 10px 6px;
+  border-radius: 10px;
+  border: 1px solid var(--app-border);
+  background: var(--app-surface);
+}
+.browser-toolbar .mantine-ActionIcon-root:disabled {
+  background: transparent;
+  color: var(--app-text-3);
+  opacity: 0.45;
+}
+
+/* A project row in the sidebar; the selected one is tinted, with text that keeps AA contrast in both themes. */
+.side-item {
+  padding: 6px 8px;
+  border-radius: 8px;
+}
+.side-item[data-active] {
+  background: var(--app-accent-soft);
+  color: var(--mantine-color-indigo-9);
+}
+[data-mantine-color-scheme="dark"] .side-item[data-active] {
+  color: var(--mantine-color-indigo-3);
+}
+
+/* Agent answers rendered from Markdown. */
+.markdown {
+  font-size: 13.5px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.markdown > * + * {
+  margin-top: 6px;
+}
+.markdown p {
+  margin: 0;
+}
+.markdown ul,
+.markdown ol {
+  margin: 0;
+  padding-left: 20px;
+}
+.markdown li + li {
+  margin-top: 2px;
+}
+.markdown a {
+  color: var(--mantine-color-indigo-7);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+[data-mantine-color-scheme="dark"] .markdown a {
+  color: var(--mantine-color-indigo-3);
+}
+.markdown blockquote {
+  margin: 0;
+  padding-left: 10px;
+  border-left: 3px solid var(--app-border);
+  color: var(--app-text-2);
+}
+.md-code {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--app-surface-2);
+  border: 1px solid var(--app-border);
+  font:
+    12px / 1.5 ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    monospace;
+  overflow-x: auto;
+  white-space: pre;
+  max-height: 420px;
+}

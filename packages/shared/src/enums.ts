@@ -46,13 +46,15 @@ export const FailureClassification = z.enum(FAILURE_CLASSIFICATIONS);
 export type FailureClassification = z.infer<typeof FailureClassification>;
 
 /**
- * What the agent may do on the target, chosen by the user per environment.
- * - auto: decided by the environment (production-like: read-only; otherwise free except destructive actions)
+ * What the agent may do on the target, chosen by the user in the composer for each message.
+ * - auto: decided by the environment (production-like: read-only; otherwise free except destructive actions). The
+ *   fallback for runs without a choice.
  * - read_only: anything that changes data is denied
  * - ask: every change needs the user's approval; destructive ones too
  * - full: changes run without asking; destructive actions still ask
+ * - autonomous: nothing asks; every action within the allowed domains runs
  */
-export const ACTION_MODES = ["auto", "read_only", "ask", "full"] as const;
+export const ACTION_MODES = ["auto", "read_only", "ask", "full", "autonomous"] as const;
 export const ActionMode = z.enum(ACTION_MODES);
 export type ActionMode = z.infer<typeof ActionMode>;
 
@@ -73,6 +75,8 @@ export const RISK_LEVELS = [
   "upload",
   "download",
   "external",
+  /** Runs a command on the user's computer (shell). */
+  "execute",
   "destructive",
 ] as const;
 export const RiskLevel = z.enum(RISK_LEVELS);

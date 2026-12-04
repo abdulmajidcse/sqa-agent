@@ -1,6 +1,6 @@
 import type { BrowserSession } from "@sqa/browser-runtime";
 import type { EvidenceService } from "@sqa/evidence-service";
-import { renderContext } from "@sqa/model-gateway";
+import { FOLLOW_UP_PREFIX, MID_RUN_PREFIX, renderContext } from "@sqa/model-gateway";
 import {
   decide,
   decideRequest,
@@ -28,8 +28,17 @@ import {
   type ToolResult,
 } from "@sqa/shared";
 import type { Repositories } from "@sqa/storage";
-import { type DiscoveryRecord, TestPlan } from "@sqa/test-domain";
+import {
+  type ChecklistItem,
+  type DiscoveryRecord,
+  extractChecklist,
+  itemLabel,
+  TestPlan,
+  totals,
+  uncoveredItems,
+} from "@sqa/test-domain";
 import type { AnyTool, ToolRegistry } from "@sqa/tool-registry";
+import { compactHistory } from "./compaction";
 import type { DownloadAnalyzer, FixtureResolver, KnowledgeRetriever, ToolContext } from "./context";
 import { actionKey, type Budgets, DEFAULT_BUDGETS, LoopDetector } from "./guards";
 import { StateMachine, stateForTool } from "./state-machine";
@@ -56,11 +65,20 @@ export interface UserInputRequest {
   prompt: string;
 }
 
+/** How a request for the user ended. `secretRef` names a one-time code the user sent in chat. */
+export interface UserInputAnswer {
+  completed: boolean;
+  note?: string;
+  secretRef?: string;
+  /** Sign-in details the user entered in the app for a "credentials" request. Become run-only secrets; never in history. */
+  secrets?: { username?: string; password?: string };
+}
+
 /** The desktop app (or a test) implements this to answer the agent's questions. */
 export interface HumanInterface {
   approve(request: ApprovalRequest): Promise<ApprovalDecision>;
   /** Resolves when the user returns control or answers. */
-  userInput(request: UserInputRequest): Promise<{ completed: boolean; note?: string }>;
+  userInput(request: UserInputRequest): Promise<Omit<UserInputAnswer, "secretRef">>;
 }
 
 export type RunUpdate =
@@ -104,6 +122,8 @@ export interface RunOptions {
   registry: ToolRegistry<ToolContext>;
   toolSettings?: { enabled?: string[]; disabled?: string[] };
   browser: BrowserSession;
+  /** Folder for commands and files on the user's computer; without one the system tools are not offered. */
+  workspace?: string;
   evidence: EvidenceService;
   repos: Repositories;
   redactor: Redactor;
@@ -119,6 +139,16 @@ export interface RunOptions {
   onUpdate?: (u: RunUpdate) => void;
   /** Called after tests have been closed, to write reports. Returns report paths. */
   generateReport(runId: string): Promise<{ format: string; path: string }[]>;
+  /**
+   * A follow-up the user sent in the same chat after the run ended. With `restore`, the run continues from its
+   * transcript with this message instead of a restart note.
+   */
+  followUp?: {
+    text: string;
+    attachments?: Attachment[];
+    /** Tokens the run used before, so its totals keep adding up. */
+    usage?: { inputTokens: number; outputTokens: number };
+  };
   /** For recovery: messages and plan restored from the event log. */
   restore?: {
     messages: AgentMessage[];
@@ -144,6 +174,14 @@ function redactTranscript(redactor: Redactor, messages: AgentMessage[]): AgentMe
       ),
     };
   });
+}
+
+/** A one-time code typed in chat: the whole message is the code, or it contains exactly one 4–8 digit number. */
+export function codeInMessage(text: string): string | undefined {
+  const t = text.trim();
+  if (/^[A-Za-z0-9-]{3,12}$/.test(t) && /\d/.test(t)) return t;
+  const digits = t.match(/\b\d{4,8}\b/g);
+  return digits?.length === 1 ? digits[0] : undefined;
 }
 
 const OBSERVATION_RESULT_LIMIT = 6;
@@ -193,10 +231,35 @@ export class AgentRuntime {
   private ctx!: ToolContext;
   private provider: ModelProvider;
   private usedFallback = false;
-  private pendingUser: ((r: { completed: boolean; note?: string }) => void) | null = null;
+  private pendingUser: ((r: UserInputAnswer) => void) | null = null;
+  /** The request the agent is waiting on, so a chat message can answer it. */
+  private pendingRequest: UserInputRequest | null = null;
+  /** Chat messages that arrived while the agent was working; added to history before the next model turn. */
+  private readonly inbox: AgentMessage[] = [];
+  /** One-time codes the user sent in chat, by secret ref. Never in history, logs or the event log. */
+  private readonly chatSecrets = new Map<string, string>();
+  /** Steps before this segment of the run: a follow-up gets a fresh step budget. */
+  private stepBase = 0;
+  private readonly priorTokens: { inputTokens: number; outputTokens: number };
+  /** The action mode in force; the user can change it from the composer while the run works. */
+  private actionMode: ActionMode;
+  private scope: ScopeProfile;
+  /** Set when a limit was reached: the agent has a few turns left to record results and finish. */
+  private wrapUp: { reason: string; turnsLeft: number } | undefined;
+  /**
+   * Plan progress (cases, results) when finishing was last pushed back (`finishPushback`). Another push-back needs
+   * progress since, so an agent that truly cannot go on still finishes.
+   */
+  private pushedBackAt: string | undefined;
+  /** The push-back given this model turn, repeated to a second finish call in the same turn. */
+  private pushback: { turn: number; reason: string } | undefined;
+  /** Items the goal's brief lists (a task list in the goal or its files); each should get a case. */
+  private checklist: ChecklistItem[] = [];
 
   constructor(private readonly o: RunOptions) {
     this.budgets = { ...DEFAULT_BUDGETS, ...o.budgets };
+    this.actionMode = o.actionMode ?? "auto";
+    this.scope = o.scope;
     this.loop = new LoopDetector(this.budgets.maxIdenticalActions);
     this.plan = o.restore?.plan ?? new TestPlan();
     for (const d of o.restore?.discoveries ?? []) this.discoveries.set(d.id, { ...d, detail: "" });
@@ -214,6 +277,8 @@ export class AgentRuntime {
       },
     ];
     this.stepSeq = o.restore?.stepSeq ?? 0;
+    this.stepBase = o.followUp ? this.stepSeq : 0;
+    this.priorTokens = o.followUp?.usage ?? { inputTokens: 0, outputTokens: 0 };
     this.checkpointed = o.restore ? this.messages.length : 0;
     this.provider = o.provider;
     this.machine.on((_from, to) => {
@@ -229,6 +294,77 @@ export class AgentRuntime {
   cancel(reason = "cancelled by user") {
     this.abort.abort(reason);
     this.pendingUser?.({ completed: false, note: reason });
+  }
+
+  /**
+   * A message the user typed in the chat while the run is active. If the agent is waiting for them it answers that
+   * request: for a one-time code the code becomes a run-only secret the model fills by reference, never sees, and
+   * control returns to the agent. Otherwise the message (and its files) reaches the model at its next turn.
+   */
+  async sendUserMessage(
+    text: string,
+    attachments: Attachment[] = [],
+  ): Promise<{ delivered: "answer" | "code" | "queued" }> {
+    if (this.machine.terminal) throw new Error("the run has ended");
+    const request = this.pendingRequest;
+    // Sign-in details are entered in the app's form, not in chat: a chat message then is just a message.
+    const resolve = request?.kind === "credentials" ? null : this.pendingUser;
+    const code = request?.kind === "otp" ? codeInMessage(text) : undefined;
+    if (code) this.o.redactor.addSecret(code);
+    await this.event("user_message", {
+      text: this.o.redactor.text(text),
+      files: attachments.map((a) => a.name),
+    });
+    const queue = (content: string) =>
+      this.inbox.push({
+        role: "user",
+        content: this.o.redactor.text(content),
+        ...(attachments.length ? { attachments: this.redactAttachments(attachments) } : {}),
+      });
+    if (request && resolve && code) {
+      const ref = `chat_code_${this.chatSecrets.size + 1}`;
+      this.chatSecrets.set(ref, code);
+      if (attachments.length) queue(`${MID_RUN_PREFIX}\n\n(files attached)`);
+      resolve({
+        completed: true,
+        note: `The user sent the one-time code in the chat instead of typing it in the page. It is stored as secretRef "${ref}" (you cannot see it): fill the code field with browser_fill and that secretRef, then submit.`,
+        secretRef: ref,
+      });
+      return { delivered: "code" };
+    }
+    if (request && resolve) {
+      if (attachments.length) queue(`${MID_RUN_PREFIX}\n\n(files attached to the answer below)`);
+      resolve({ completed: true, note: `The user answered in the chat: ${this.o.redactor.text(text)}` });
+      return { delivered: "answer" };
+    }
+    queue(`${MID_RUN_PREFIX}\n\n${text}`);
+    return { delivered: "queued" };
+  }
+
+  /**
+   * The user picked another action mode in the composer. It applies from the next action: the policy, the network
+   * guard and the run state the model sees all follow it. A read-only audit scope chosen by "auto" is lifted for an
+   * explicit mode, as at run start.
+   */
+  async setActionMode(mode: ActionMode) {
+    if (mode === this.actionMode) return;
+    const from = this.actionMode;
+    this.actionMode = mode;
+    if (mode !== "auto" && this.scope === "read_only_audit") this.scope = "standard";
+    await this.o.repos.runs.update(this.o.runId, { actionMode: mode, scope: this.scope });
+    await this.installNetworkGuard();
+    await this.event("action_mode_changed", { from, to: mode });
+  }
+
+  private redactAttachments(attachments: Attachment[]): Attachment[] {
+    return attachments.map((a) => (a.kind === "text" ? { ...a, text: this.o.redactor.text(a.text) } : a));
+  }
+
+  /** An assistant message for the chat: shown live and kept in the event log, so the chat can be reopened later. */
+  private say(text: string) {
+    const redacted = this.o.redactor.text(text);
+    this.update({ type: "message", role: "assistant", text: redacted });
+    void this.event("assistant_message", { text: redacted });
   }
 
   private update(u: RunUpdate) {
@@ -247,19 +383,24 @@ export class AgentRuntime {
   }
 
   private buildContext(): ToolContext {
+    const refs = () => this.secretRefs();
     return {
       runId: this.o.runId,
       projectId: this.o.projectId,
       environment: this.o.environment,
       browser: this.o.browser,
+      ...(this.o.workspace ? { workspace: this.o.workspace } : {}),
+      signal: this.abort.signal,
       plan: this.plan,
       discoveries: this.discoveries,
       evidence: this.o.evidence,
       repos: this.o.repos,
       redactor: this.o.redactor,
       log: this.o.log,
-      secret: this.o.secret,
-      secretRefs: this.o.secretRefs,
+      secret: async (ref) => this.chatSecrets.get(ref) ?? this.o.secret(ref),
+      get secretRefs() {
+        return refs();
+      },
       fixtures: this.o.fixtures,
       knowledge: this.o.knowledge,
       downloads: this.o.downloads,
@@ -281,16 +422,85 @@ export class AgentRuntime {
       },
       finishRequested: false,
       completeRequested: null,
+      finishPushback: () => this.finishPushback(),
     };
+  }
+
+  /** The brief's items still without a case, for the model. */
+  private briefRemaining() {
+    const missing = uncoveredItems(
+      this.checklist,
+      [...this.plan.cases.values()].map((c) => c.title),
+    );
+    return `The brief lists ${this.checklist.length} items and ${missing.length} have no case yet (${missing
+      .slice(0, 60)
+      .map((i) => i.id ?? i.title)
+      .join(", ")}${missing.length > 60 ? ", …" : ""}): keep testing them in order.`;
+  }
+
+  /** Whether the brief lists items without a case, and the run could test them. */
+  private briefLeft() {
+    if (this.wrapUp || this.budgetExceeded() || !this.checklist.length) return false;
+    return (
+      uncoveredItems(
+        this.checklist,
+        [...this.plan.cases.values()].map((c) => c.title),
+      ).length > 0
+    );
+  }
+
+  /**
+   * Why the agent should keep testing instead of finishing: brief items without a case, or cases without a result.
+   * Undefined when it may finish: all done, a limit was hit, or nothing changed since the last push-back.
+   */
+  private finishPushback(): string | undefined {
+    if (this.wrapUp || this.budgetExceeded()) return undefined;
+    const cases = [...this.plan.cases.values()];
+    const missing = uncoveredItems(
+      this.checklist,
+      cases.map((c) => c.title),
+    );
+    const open = this.plan.unresolved();
+    if (!missing.length && !open.length) return undefined;
+    if (this.pushback?.turn === this.modelTurns) return this.pushback.reason;
+    const progress = `${cases.length}/${cases.filter((c) => c.status).length}`;
+    if (this.pushedBackAt === progress) return undefined;
+    this.pushedBackAt = progress;
+    void this.event("finish_pushed_back", { uncovered: missing.length, open: open.length });
+    const parts = ["not finished: the QA is not complete and there is budget left to continue."];
+    if (missing.length)
+      parts.push(
+        `The brief lists ${this.checklist.length} items to test and ${missing.length} have no case yet: ${missing
+          .slice(0, 60)
+          .map((i) => itemLabel(i))
+          .join(
+            "; ",
+          )}${missing.length > 60 ? ` and ${missing.length - 60} more` : ""}. Create a case for each (title starting with its id, expected result from what the brief says must be true) and test them in the brief's order.`,
+      );
+    if (open.length)
+      parts.push(
+        `${open.length} case(s) have no result yet: ${open
+          .slice(0, 40)
+          .map((c) => `${c.id} "${c.title}"`)
+          .join(
+            ", ",
+          )}. Test each one now like a careful human tester would (a failed or blocked dependency does not stop you checking a case another way).`,
+      );
+    parts.push(
+      "Record BLOCKED, NOT_TESTED or SKIPPED with a concrete reason only for items you truly cannot run (a blocker that stops one flow rarely stops the others). If you finish again without testing more, the run ends with the rest listed as not tested.",
+    );
+    const reason = parts.join(" ");
+    this.pushback = { turn: this.modelTurns, reason };
+    return reason;
   }
 
   /** Request guard for production-like environments: blocks non-GET requests outside approved windows. */
   private installNetworkGuard() {
     const env = this.o.environment;
-    if (!guardActive(this.o.actionMode, env.effectiveKind)) return this.o.browser.setGuard(undefined);
+    if (!guardActive(this.actionMode, env.effectiveKind)) return this.o.browser.setGuard(undefined);
     return this.o.browser.setGuard((req) => {
       const d = decideRequest(req, {
-        mode: this.o.actionMode,
+        mode: this.actionMode,
         environment: env.effectiveKind,
         allowedDomains: env.allowedDomains,
         mutationWindowOpen: this.mutationWindow,
@@ -309,10 +519,10 @@ export class AgentRuntime {
       goal: this.o.goal,
       targetUrl: env.baseUrl,
       environment: { name: env.name, kind: env.kind, effectiveKind: env.effectiveKind },
-      scope: this.o.scope,
+      scope: this.scope,
       agentState: this.machine.state,
-      policySummary: policySummary(env.effectiveKind, this.o.scope, env.allowedDomains, this.o.actionMode),
-      secretRefs: this.o.secretRefs,
+      policySummary: policySummary(env.effectiveKind, this.scope, env.allowedDomains, this.actionMode),
+      secretRefs: this.secretRefs(),
       fixtures: this.fixtureSummaries,
       plan: {
         suites: [...p.suites.values()].map((s) => ({ id: s.id, title: s.title })),
@@ -329,14 +539,31 @@ export class AgentRuntime {
       discoveries: [...this.discoveries.values()].map((d) => ({ id: d.id, kind: d.kind, title: d.title })),
       knowledge: [],
       memories: this.memories,
+      ...(this.o.workspace ? { workspace: this.o.workspace } : {}),
+      ...(this.checklist.length
+        ? {
+            brief: {
+              total: this.checklist.length,
+              uncovered: uncoveredItems(
+                this.checklist,
+                [...p.cases.values()].map((c) => c.title),
+              ).map((i) => i.id ?? i.title),
+            },
+          }
+        : {}),
       stepCount: this.stepSeq,
-      remainingSteps: Math.max(0, this.budgets.maxSteps - this.stepSeq),
+      remainingSteps: Math.max(0, this.budgets.maxSteps - (this.stepSeq - this.stepBase)),
     };
+  }
+
+  private secretRefs() {
+    return [...new Set([...this.o.secretRefs, ...this.chatSecrets.keys()])];
   }
 
   /** Runs to a terminal state. Never throws; failures become the FAILED state with a reason. */
   async run(): Promise<AgentState> {
     this.ctx = this.buildContext();
+    this.checklist = this.briefChecklist();
     try {
       await this.installNetworkGuard();
       const fixtures = await this.o.fixtures.list();
@@ -351,7 +578,40 @@ export class AgentRuntime {
         .filter((m) => m.confirmed)
         .slice(0, MAX_MEMORIES)
         .map((m) => ({ type: m.type, key: m.key, value: this.o.redactor.text(m.value) }));
-      if (this.o.restore) {
+      if (this.o.restore && this.o.followUp) {
+        this.machine.to("UNDERSTANDING_GOAL");
+        this.machine.to("CLASSIFYING_ENVIRONMENT");
+        this.machine.to("LOADING_PROJECT_KNOWLEDGE");
+        this.machine.to("DISCOVERING");
+        const { text, attachments } = this.o.followUp;
+        // Cases the run stopped before reaching are open again, so "continue" or "finish the QA" can test them.
+        const reopened = this.plan.reopenNeverRan();
+        for (const c of reopened) await this.ctx.persistCase(c.id);
+        if (reopened.length) await this.event("cases_reopened", { count: reopened.length });
+        await this.event("run_continued", {
+          text: this.o.redactor.text(text),
+          files: (attachments ?? []).map((a) => a.name),
+          steps: this.stepSeq,
+        });
+        const general = this.o.environment.baseUrl === "about:blank" && this.plan.cases.size === 0;
+        this.messages.push({
+          role: "user",
+          content: this.o.redactor.text(
+            general
+              ? `${FOLLOW_UP_PREFIX}\n\n${text}\n\n(Earlier messages and files in this chat are above.)`
+              : `${FOLLOW_UP_PREFIX}\n\n${text}\n\n(The run continues with the same plan and history; add cases for new work.${
+                  reopened.length
+                    ? ` ${reopened.length} planned case(s) the run did not reach before are open again: test them if the message asks to continue or complete the QA.`
+                    : ""
+                } The browser was reopened, so earlier element ids are invalid: inspect first. Files attached earlier in this chat are in the earlier messages.${
+                  this.o.restore.unresolvedMutation
+                    ? ` The last action (${this.o.restore.unresolvedMutation.tool}) may or may not have taken effect; do not repeat it without checking.`
+                    : ""
+                })`,
+          ),
+          ...(attachments?.length ? { attachments: this.redactAttachments(attachments) } : {}),
+        });
+      } else if (this.o.restore) {
         this.machine.to("UNDERSTANDING_GOAL");
         this.machine.to("CLASSIFYING_ENVIRONMENT");
         this.machine.to("LOADING_PROJECT_KNOWLEDGE");
@@ -373,7 +633,8 @@ export class AgentRuntime {
         this.machine.to("UNDERSTANDING_GOAL");
         await this.event("run_started", {
           goal: this.o.goal,
-          scope: this.o.scope,
+          files: (this.o.attachments ?? []).map((a) => this.o.redactor.text(a.name)),
+          scope: this.scope,
           provider: this.o.providerLabel,
         });
         this.machine.to("CLASSIFYING_ENVIRONMENT");
@@ -406,10 +667,56 @@ export class AgentRuntime {
         const message = (error as Error).message;
         this.o.log.error("run failed", { runId: this.o.runId, error: message });
         await this.event("run_failed", { error: message });
-        await this.closeAndReport(`run failed: ${message}`, "FAILED", message);
+        await this.closeAndReport(
+          `run failed: ${message}`,
+          "FAILED",
+          message,
+          `The run stopped: ${message}.`,
+        );
       }
     }
     return this.machine.state;
+  }
+
+  /** The task list in the goal, its files and a follow-up's files; none for a general chat. */
+  private briefChecklist(): ChecklistItem[] {
+    if (this.o.environment.baseUrl === "about:blank") return [];
+    const texts: string[] = [];
+    const add = (content: string, attachments?: Attachment[]) => {
+      texts.push(content);
+      for (const a of attachments ?? []) if (a.kind === "text") texts.push(a.text);
+    };
+    const first = this.messages[0];
+    if (first?.role === "user") add(first.content, first.attachments);
+    if (this.o.followUp) add(this.o.followUp.text, this.o.followUp.attachments);
+    return extractChecklist(texts);
+  }
+
+  /**
+   * Brief items that never got a case become cases now, so the report lists them (as not tested) beside the rest and
+   * a follow-up "continue" reopens them.
+   */
+  private async planUncovered() {
+    const missing = uncoveredItems(
+      this.checklist,
+      [...this.plan.cases.values()].map((c) => c.title),
+    );
+    if (!missing.length) return;
+    const existing = this.plan.suites.size;
+    const suite = [...this.plan.suites.values()][0] ?? this.plan.createSuite("Listed in the brief");
+    if (this.plan.suites.size > existing)
+      await this.o.repos.runData.insertSuite({ ...suite, runId: this.o.runId });
+    for (const i of missing) {
+      const must = /Must be true:\s*(.+)$/i.exec(i.detail)?.[1] ?? i.detail;
+      const c = this.plan.createCase({
+        suiteId: suite.id,
+        title: this.o.redactor.text(itemLabel(i)).slice(0, 200),
+        objective: this.o.redactor.text(i.detail || i.title).slice(0, 2000),
+        expected: this.o.redactor.text(must || "As the brief describes.").slice(0, 2000),
+      });
+      await this.o.repos.runData.insertCase({ ...c, runId: this.o.runId });
+    }
+    await this.event("brief_items_planned", { count: missing.length });
   }
 
   private async finishCancelled() {
@@ -418,18 +725,35 @@ export class AgentRuntime {
   }
 
   private async loopUntilDone() {
-    const offered = this.o.registry.available(this.o.environment.effectiveKind, this.o.toolSettings);
+    const offered = this.o.registry
+      .available(this.o.environment.effectiveKind, this.o.toolSettings)
+      .filter((t) => t.category !== "system" || !!this.o.workspace);
     const offeredNames = new Set(offered.map((t) => t.name));
     const toolDefs = this.o.registry.definitionsForModel(offered);
 
     while (!this.machine.terminal) {
       if (this.abort.signal.aborted) throw new Error("cancelled");
-      const budget = this.budgetExceeded();
+      // Chat messages that arrived while the last turn ran.
+      if (this.inbox.length) this.messages.push(...this.inbox.splice(0));
+      const budget = this.wrapUp ? undefined : this.budgetExceeded();
       if (budget) {
+        // A limit does not cut the run off mid-case: the agent records what it has and finishes with a summary.
         await this.event("budget_exceeded", { reason: budget });
-        this.update({ type: "message", role: "system", text: `Stopping: ${budget}.` });
-        return this.closeAndReport(`not run: ${budget}`, "COMPLETED", undefined, `Stopped early: ${budget}.`);
+        this.update({ type: "message", role: "system", text: `Wrapping up: ${budget}.` });
+        this.wrapUp = { reason: budget, turnsLeft: this.budgets.wrapUpTurns };
+        this.messages.push({
+          role: "user",
+          content: `Limit reached: ${budget}. Do not start new cases. Record the results you have for cases in progress, then call test_finish and control_complete with a summary that says which cases were covered and which were not reached.`,
+        });
       }
+      if (this.wrapUp && this.wrapUp.turnsLeft-- <= 0)
+        return this.closeAndReport(
+          `not run: ${this.wrapUp.reason}`,
+          "COMPLETED",
+          undefined,
+          `Stopped: ${this.wrapUp.reason}.`,
+        );
+      await this.compact();
 
       const response = await this.callModel(toolDefs);
       this.modelTurns++;
@@ -439,8 +763,8 @@ export class AgentRuntime {
       }
       this.update({
         type: "usage",
-        inputTokens: this.inputTokens,
-        outputTokens: this.outputTokens,
+        inputTokens: this.priorTokens.inputTokens + this.inputTokens,
+        outputTokens: this.priorTokens.outputTokens + this.outputTokens,
         steps: this.stepSeq,
       });
       await this.event("model_response", {
@@ -452,10 +776,21 @@ export class AgentRuntime {
       switch (response.type) {
         case "assistant_message":
           this.messages.push({ role: "assistant", text: response.text, replay: response.replay });
-          this.update({ type: "message", role: "assistant", text: this.o.redactor.text(response.text) });
+          // A plain answer with no testing under way ends the turn, as in a chat; the user replies with a follow-up.
+          // Not while the brief still lists untested items: that answer is a progress note, and testing goes on.
+          if (![...this.plan.cases.values()].some((c) => !c.status) && !this.briefLeft())
+            return this.closeAndReport(
+              "not run before the agent answered",
+              "COMPLETED",
+              undefined,
+              response.text,
+            );
+          this.say(response.text);
           this.messages.push({
             role: "user",
-            content: "Continue by calling a tool. Call test_finish and control_complete when done.",
+            content: `Continue by calling a tool. Call test_finish and control_complete when done.${
+              this.briefLeft() ? ` ${this.briefRemaining()}` : ""
+            }`,
           });
           this.consecutiveFailures++;
           if (this.consecutiveFailures >= this.budgets.maxConsecutiveFailures)
@@ -482,7 +817,12 @@ export class AgentRuntime {
           this.consecutiveFailures++;
           if (!response.retryable || this.consecutiveFailures >= this.budgets.maxConsecutiveFailures) {
             await this.event("provider_error", { message: response.message });
-            return this.closeAndReport(`not run: ${response.message}`, "FAILED", response.message);
+            return this.closeAndReport(
+              `not run: ${response.message}`,
+              "FAILED",
+              response.message,
+              `The run stopped: ${response.message}.`,
+            );
           }
           break;
         case "approval_request":
@@ -495,8 +835,7 @@ export class AgentRuntime {
           });
           break;
         case "tool_calls": {
-          if (response.text)
-            this.update({ type: "message", role: "assistant", text: this.o.redactor.text(response.text) });
+          if (response.text) this.say(response.text);
           this.messages.push({
             role: "assistant",
             text: response.text,
@@ -536,6 +875,29 @@ export class AgentRuntime {
     }
   }
 
+  /**
+   * Compacts a long history into the goal, a note with the plan and what happened, and the newest turns. Rare by
+   * design (it restarts the prompt cache); it keeps long QA runs within the model's context and the input budget.
+   */
+  private async compact() {
+    const max = this.budgets.compactAtChars;
+    const next = compactHistory(this.messages, {
+      maxChars: max,
+      keepChars: Math.floor(max / 4),
+      runState: renderContext(this.agentContext()),
+    });
+    if (!next) return;
+    const before = this.messages.length;
+    this.messages = next;
+    this.frozenState = undefined;
+    await this.o.repos.events.append(this.o.runId, "transcript", {
+      reset: true,
+      messages: redactTranscript(this.o.redactor, this.messages),
+    });
+    this.checkpointed = this.messages.length;
+    await this.event("history_compacted", { before, after: this.messages.length });
+  }
+
   /** Keeps only the latest few full observations in history to bound context size. */
   private trimResults(results: ToolResult[]): ToolResult[] {
     const all = this.messages.filter((m): m is Extract<AgentMessage, { role: "tool" }> => m.role === "tool");
@@ -565,6 +927,15 @@ export class AgentRuntime {
     return results;
   }
 
+  /** Checkpoints new messages so a crashed or followed-up run continues with the same history. Not sent to the UI. */
+  private async checkpoint() {
+    if (this.messages.length <= this.checkpointed) return;
+    await this.o.repos.events.append(this.o.runId, "transcript", {
+      messages: redactTranscript(this.o.redactor, this.messages.slice(this.checkpointed)),
+    });
+    this.checkpointed = this.messages.length;
+  }
+
   /** Full run state now and then; otherwise only the lines that differ from the previous frozen state. */
   private freezeState(context: AgentContext): string {
     const full = renderContext(context);
@@ -588,7 +959,7 @@ export class AgentRuntime {
 
   private budgetExceeded(): string | undefined {
     const b = this.budgets;
-    if (this.stepSeq >= b.maxSteps) return `step limit of ${b.maxSteps} reached`;
+    if (this.stepSeq - this.stepBase >= b.maxSteps) return `step limit of ${b.maxSteps} reached`;
     if (this.modelTurns >= b.maxModelTurns) return `model turn limit of ${b.maxModelTurns} reached`;
     if (this.inputTokens >= b.maxInputTokens) return "input token budget exhausted";
     if (this.outputTokens >= b.maxOutputTokens) return "output token budget exhausted";
@@ -606,13 +977,7 @@ export class AgentRuntime {
     const last = this.messages.at(-1);
     if (last && last.role !== "assistant" && last.context === undefined)
       last.context = this.freezeState(context);
-    // Checkpoint new messages so a crashed run can resume with the same history. Not sent to the UI.
-    if (this.messages.length > this.checkpointed) {
-      await this.o.repos.events.append(this.o.runId, "transcript", {
-        messages: redactTranscript(this.o.redactor, this.messages.slice(this.checkpointed)),
-      });
-      this.checkpointed = this.messages.length;
-    }
+    await this.checkpoint();
     let attempt = 0;
     for (;;) {
       const requestId = newId("req");
@@ -674,7 +1039,35 @@ export class AgentRuntime {
     }
   }
 
+  /** Tools that wait for a person (approval, user input, pause) are not timed. */
+  private withToolTimeout<T>(tool: AnyTool<ToolContext>, work: Promise<T>): Promise<T> {
+    // Commands carry their own timeout (up to 10 minutes).
+    if (tool.category === "control" || tool.name === "system_run_command") return work;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const ms = this.budgets.toolTimeoutMs;
+    return Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`${tool.name} timed out after ${Math.round(ms / 1000)}s`)),
+          ms,
+        );
+      }),
+    ]).finally(() => clearTimeout(timer));
+  }
+
   private async describeTarget(tool: AnyTool<ToolContext>, args: Record<string, unknown>) {
+    // Web reading and the user's computer are not the target application: no host or element to check.
+    if (tool.category === "web" || tool.category === "system") {
+      // What the feed shows next to the verb: the command, path, query or address.
+      const what = args.command ?? args.query ?? args.url ?? args.pattern ?? args.path;
+      return {
+        host: "",
+        label: typeof what === "string" ? this.o.redactor.text(what).slice(0, 200) : undefined,
+        describe: null,
+        ownedTestRecord: false,
+      };
+    }
     const tab = this.o.browser.active;
     let host = "";
     try {
@@ -757,11 +1150,11 @@ export class AgentRuntime {
                 environment: this.o.environment.effectiveKind,
                 allowedDomains: this.o.environment.allowedDomains,
                 disabledTools: this.o.toolSettings?.disabled,
-                mode: this.o.actionMode,
+                mode: this.actionMode,
               },
             );
     if (
-      tool.name === "browser_open" &&
+      (tool.name === "browser_open" || tool.name === "browser_new_tab") &&
       typeof args.url === "string" &&
       !hostAllowed(safeHost(args.url), this.o.environment.allowedDomains)
     )
@@ -771,8 +1164,8 @@ export class AgentRuntime {
         rule: "domain.not_allowed",
       };
     if (
-      this.o.scope === "read_only_audit" &&
-      ["mutate", "upload", "destructive", "external"].includes(risk) &&
+      this.scope === "read_only_audit" &&
+      ["mutate", "upload", "destructive", "external", "execute"].includes(risk) &&
       !isAuth
     )
       policy = {
@@ -782,6 +1175,13 @@ export class AgentRuntime {
       };
     const priorDenial = this.deniedKeys.get(`${tool.name}|${target.label ?? ""}|${target.host}`);
     if (priorDenial) policy = { decision: "deny", reason: priorDenial, rule: "previously_denied" };
+    // Autonomous: the user chose not to be asked. Denials (domains, disabled tools) still hold.
+    if (this.actionMode === "autonomous" && policy.decision === "require_approval")
+      policy = {
+        decision: "allow",
+        reason: `${policy.reason}; allowed without asking in autonomous mode`,
+        rule: "mode.autonomous",
+      };
 
     const stepId = newId("step");
     const seq = ++this.stepSeq;
@@ -875,7 +1275,7 @@ export class AgentRuntime {
     const opensWindow =
       policy.decision !== "allow" ||
       (["mutate", "upload"].includes(risk) &&
-        !guardActive(this.o.actionMode, this.o.environment.effectiveKind));
+        !guardActive(this.actionMode, this.o.environment.effectiveKind));
     this.mutationWindow = opensWindow;
     this.loginWindow = isAuth;
     this.loop.record(key);
@@ -893,7 +1293,7 @@ export class AgentRuntime {
     });
     const started = Date.now();
     try {
-      const output = await this.o.registry.execute(tool, args, this.ctx);
+      const output = await this.withToolTimeout(tool, this.o.registry.execute(tool, args, this.ctx));
       const durationMs = Date.now() - started;
       if (caseId && (tool.category === "browser" || tool.category === "file"))
         this.caseSteps.set(caseId, (this.caseSteps.get(caseId) ?? 0) + 1);
@@ -988,8 +1388,12 @@ export class AgentRuntime {
       id: newId("appr"),
       tool: tool.name,
       requestedAction:
-        `${tool.name.replace(/^browser_|^file_/, "").replaceAll("_", " ")} ${target.label ? `"${target.label}"` : ""}`.trim(),
-      targetDomain: target.host,
+        tool.name === "system_run_command"
+          ? `run: ${this.o.redactor.text(String(args.command)).slice(0, 500)}`
+          : tool.category === "system"
+            ? `${tool.name.replace(/^system_/, "").replaceAll("_", " ")} ${String(args.path ?? "")}`.trim()
+            : `${tool.name.replace(/^browser_|^file_/, "").replaceAll("_", " ")} ${target.label ? `"${target.label}"` : ""}`.trim(),
+      targetDomain: tool.category === "system" ? "this computer" : target.host,
       targetRecord: this.o.browser.active.title || null,
       environment: this.o.environment.effectiveKind,
       expectedEffect: this.o.redactor.text(reason ?? `${risk} action`),
@@ -1042,24 +1446,36 @@ export class AgentRuntime {
     return decision;
   }
 
-  private async askUser(kind: string, prompt: string): Promise<{ completed: boolean; note?: string }> {
+  private async askUser(kind: string, prompt: string): Promise<UserInputAnswer> {
     const request: UserInputRequest = { id: newId("ui"), kind, prompt: this.o.redactor.text(prompt) };
     const previous = this.machine.state;
     this.machine.to("WAITING_FOR_USER");
     this.update({ type: "user_input", request });
     await this.event("user_input_requested", request);
     this.userInControl = true;
-    const answer = await Promise.race([
+    const raw = await Promise.race([
       this.o.human.userInput(request),
-      new Promise<{ completed: boolean; note?: string }>((resolve) => {
+      new Promise<UserInputAnswer>((resolve) => {
         this.pendingUser = resolve;
+        this.pendingRequest = request;
         this.abort.signal.addEventListener("abort", () => resolve({ completed: false, note: "cancelled" }), {
           once: true,
         });
       }),
     ]);
     this.pendingUser = null;
+    this.pendingRequest = null;
     this.userInControl = false;
+    const { secrets, ...answer } = raw;
+    const refs: string[] = [];
+    for (const [ref, value] of Object.entries(secrets ?? {}))
+      if (value) {
+        this.o.redactor.addSecret(value);
+        this.chatSecrets.set(ref, value);
+        refs.push(ref);
+      }
+    if (refs.length)
+      answer.note = `The user entered sign-in details in the app. Fill them with browser_fill and secretRef ${refs.map((r) => `"${r}"`).join(" and ")} (you cannot see them).`;
     // Whatever happened while the user was in control, the agent is back in charge now.
     await this.o.browser.setController("ai");
     this.update({ type: "controller", controller: "ai" });
@@ -1072,6 +1488,20 @@ export class AgentRuntime {
     return answer;
   }
 
+  /** What the run covered, and which cases it did not reach and how to pick them up again. */
+  private coverageNote(closed: { title: string }[]): string {
+    const t = totals(this.plan.cases.values());
+    if (!t.total) return "";
+    const counts = (["PASS", "FAIL", "BLOCKED", "SKIPPED", "NOT_TESTED"] as const)
+      .filter((k) => t[k])
+      .map((k) => `${t[k]} ${k === "NOT_TESTED" ? "not tested" : k.toLowerCase()}`)
+      .join(", ");
+    const line = `Coverage: ${t.total} case${t.total === 1 ? "" : "s"} — ${counts}.`;
+    if (!closed.length) return line;
+    const names = closed.slice(0, 8).map((c) => `“${c.title}”`);
+    return `${line} Not reached: ${names.join(", ")}${closed.length > 8 ? ` and ${closed.length - 8} more` : ""}. Send “continue” to test them in this chat.`;
+  }
+
   /** Closes unresolved cases honestly, reconciles, writes reports and sets the terminal state. */
   private async closeAndReport(
     unresolvedReason: string,
@@ -1081,6 +1511,9 @@ export class AgentRuntime {
   ) {
     if (!this.machine.terminal && this.machine.can("RECONCILING_COVERAGE"))
       this.machine.to("RECONCILING_COVERAGE");
+    // The final turn too, so a follow-up in the same chat sees how the run ended.
+    await this.checkpoint().catch(() => undefined);
+    await this.planUncovered();
     const closed = this.plan.closeUnresolved(unresolvedReason);
     for (const c of closed) await this.ctx.persistCase(c.id);
     if (closed.length)
@@ -1091,9 +1524,9 @@ export class AgentRuntime {
     });
     await this.o.repos.runs.update(this.o.runId, {
       stepCount: this.stepSeq,
-      inputTokens: this.inputTokens,
-      outputTokens: this.outputTokens,
-      summary: summary ?? null,
+      inputTokens: this.priorTokens.inputTokens + this.inputTokens,
+      outputTokens: this.priorTokens.outputTokens + this.outputTokens,
+      summary: summary ? [summary, this.coverageNote(closed)].filter(Boolean).join("\n\n") : null,
       failureReason: failure ?? null,
       endedAt: new Date().toISOString(),
     });
@@ -1102,6 +1535,8 @@ export class AgentRuntime {
     else this.machine.force(terminal);
     // State is already terminal; the report reflects it.
     await this.o.repos.runs.update(this.o.runId, { state: this.machine.state });
+    const coverage = this.coverageNote(closed);
+    if (summary) this.say(coverage ? `${summary}\n\n${coverage}` : summary);
     try {
       const files = await this.o.generateReport(this.o.runId);
       await this.event("report_generated", { files: files.map((f) => f.format) });
@@ -1132,14 +1567,25 @@ export function policySummary(
       ? "Action mode: read-only (chosen by the user). Reading, navigating, typing and signing in are allowed; creating, changing, uploading, deleting and integrations are denied; downloads need approval. Unapproved non-GET requests are blocked at the network level."
       : mode === "ask"
         ? "Action mode: ask first (chosen by the user). Reading, navigating, typing and signing in are allowed; every change, upload, download, integration and destructive action needs the user's approval. Unapproved non-GET requests are blocked at the network level."
-        : mode === "full"
-          ? "Action mode: full access (chosen by the user). Changes run without asking; destructive or irreversible actions still need approval."
-          : prod
-            ? "Production rules: reading and navigating are allowed; creating, submitting state changes, uploading, downloading and integrations need user approval; deleting, financial changes, refunds, publishing, permission changes and other irreversible actions are denied. Unapproved non-GET requests are blocked at the network level."
-            : `Non-production (${kind}): actions are allowed except destructive ones, which need approval.`;
+        : mode === "autonomous"
+          ? "Action mode: autonomous (chosen by the user). Every action within the allowed domains runs without approval, including deleting and other irreversible actions; act carefully and only as far as the goal needs."
+          : mode === "full"
+            ? "Action mode: full access (chosen by the user). Changes run without asking; destructive or irreversible actions still need approval."
+            : prod
+              ? "Production rules: reading and navigating are allowed; creating, submitting state changes, uploading, downloading and integrations need user approval; deleting, financial changes, refunds, publishing, permission changes and other irreversible actions are denied. Unapproved non-GET requests are blocked at the network level."
+              : `Non-production (${kind}): actions are allowed except destructive ones, which need approval.`;
+  const commands =
+    mode === "read_only"
+      ? "Commands and file changes on the user's computer are denied; reading files is allowed."
+      : mode === "autonomous"
+        ? "Commands and file changes on the user's computer run without asking."
+        : mode === "ask"
+          ? "Every command and file change on the user's computer needs approval."
+          : "Commands on the user's computer need approval; file changes in the workspace do not.";
   return [
-    `Allowed domains: ${domains.join(", ") || "none"}`,
+    `Allowed domains: ${domains.includes("*") ? "any site (general chat)" : domains.join(", ") || "none"}`,
     modeLine,
+    commands,
     scope === "read_only_audit"
       ? "Scope is read-only audit: actions that change data will be denied."
       : `Scope: ${scope}.`,

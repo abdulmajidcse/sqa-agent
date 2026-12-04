@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type ElectronApplication, _electron as electron, expect, type Page, test } from "@playwright/test";
 import { type RunningDemo, startDemoTarget } from "@sqa/demo-target";
+import { chooseMode, createProject, signIn } from "./helpers";
 
 let app: ElectronApplication;
 let ui: Page;
@@ -27,17 +28,12 @@ test.afterAll(async () => {
   rmSync(dataDir, { recursive: true, force: true });
 });
 
-test("journey 2 on production: approval dialog, read-only scope, no data changed", async () => {
-  await ui.getByTestId("new-project").click();
-  await ui.getByLabel("Target URL").fill(`${demo.url}/`);
-  await ui.getByText("Production", { exact: true }).click();
-  await ui.getByLabel("Test account username (optional)").fill("qa.user@example.test");
-  await ui.getByLabel("Test account password (optional)").fill("Correct-Horse-9");
-  await ui.getByRole("button", { name: "Create project" }).click();
-  await expect(ui.getByTestId("env-badge").first()).toHaveText("Production");
-
-  await ui.getByLabel("Goal").fill("Discover and test the order flow.");
+test("journey 2 in Read-only mode: approval dialog for downloads, changes skipped, no data changed", async () => {
+  await createProject(ui);
+  await chooseMode(ui, "Read-only");
+  await ui.getByLabel("Goal").fill(`Discover and test the order flow on ${demo.url}/`);
   await ui.getByRole("button", { name: "Start run" }).click();
+  await signIn(ui);
 
   // The target view is sandboxed: no Node in the page.
   const target = await (async () => {
@@ -51,10 +47,9 @@ test("journey 2 on production: approval dialog, read-only scope, no data changed
   expect(await target.evaluate(() => typeof (globalThis as { process?: unknown }).process)).toBe("undefined");
   expect(await target.evaluate(() => typeof (window as unknown as { sqa?: unknown }).sqa)).toBe("undefined");
 
-  // Downloads need approval in production: the dialog shows the action, domain and environment.
+  // Downloads need approval in Read-only mode: the dialog shows the action and why it asks.
   const dialog = ui.getByTestId("approval-dialog");
   await expect(dialog).toBeVisible({ timeout: 90_000 });
-  await expect(dialog).toContainText("production");
   await expect(dialog).toContainText("download");
   await dialog.getByRole("button", { name: "Allow once" }).click();
 
@@ -71,4 +66,15 @@ test("journey 2 on production: approval dialog, read-only scope, no data changed
   // Nothing in the target changed.
   expect(demo.state.orders.find((o) => o.id === "ORD-1001")!.status).toBe("Pending");
   expect(demo.state.orders.every((o) => !o.customer.startsWith("QA-AUTO"))).toBe(true);
+});
+
+test("Auto mode: the agent never stops to ask, and changes go through", async () => {
+  await ui.getByTestId("new-chat").click();
+  await chooseMode(ui, "Auto");
+  await ui.getByLabel("Goal").fill("Discover and test the order flow.");
+  await ui.getByRole("button", { name: "Start run" }).click();
+  // The site is the project's from the first chat, and the project's browser profile is still signed in.
+  await expect(ui.getByTestId("agent-state")).toHaveText("COMPLETED", { timeout: 120_000 });
+  await expect(ui.getByTestId("approval-dialog")).toHaveCount(0);
+  expect(demo.state.orders.some((o) => o.customer.startsWith("QA-AUTO"))).toBe(true);
 });

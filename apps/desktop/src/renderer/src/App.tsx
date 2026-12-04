@@ -2,12 +2,13 @@ import { ActionIcon, Group, Kbd, Splitter, Text, Tooltip } from "@mantine/core";
 import { useHotkeys, useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import {
+  IconBrowser,
   IconLayoutSidebarLeftCollapse,
   IconLayoutSidebarLeftExpand,
   IconSettings,
 } from "@tabler/icons-react";
 import { useEffect, useRef, useState } from "react";
-import { call, onRunUpdate } from "./api";
+import { call, onBrowserUpdate, onFocusChat, onRunUpdate } from "./api";
 import { AppMark } from "./components/AppMark";
 import { ApprovalDialog } from "./components/ApprovalDialog";
 import { BrowserPane } from "./components/BrowserPane";
@@ -17,20 +18,30 @@ import { RunPanels } from "./components/RunPanels";
 import { Settings } from "./components/Settings";
 import { ProjectDialog, Sidebar } from "./components/Sidebar";
 import { EnvBadge, STATE_LABEL } from "./components/ui";
-import { type Provider, useStore } from "./store";
+import {
+  type ChatHistory,
+  type Environment,
+  type Provider,
+  rememberBrowserOpen,
+  type UserTab,
+  useStore,
+} from "./store";
 
 const isMac = navigator.userAgent.includes("Mac");
 
 function TitleBar({
   sidebar,
   onToggleSidebar,
+  onToggleBrowser,
   onSettings,
 }: {
   sidebar: boolean;
   onToggleSidebar: () => void;
+  onToggleBrowser: () => void;
   onSettings: () => void;
 }) {
-  const { projects, projectId, environments, run } = useStore();
+  const { projects, projectId, environments, run, chats, browserOpen } = useStore();
+  const running = Object.values(chats).filter((c) => !c.finished).length;
   const project = projects.find((p) => p.id === projectId);
   return (
     <div
@@ -73,6 +84,11 @@ function TitleBar({
         </>
       )}
       <div style={{ flex: 1 }} />
+      {running > 1 && (
+        <Text size="xs" c="var(--app-text-3)" data-testid="running-chats">
+          {running} chats running
+        </Text>
+      )}
       {run && !run.finished && (
         <Group gap={6} wrap="nowrap">
           <span
@@ -88,6 +104,23 @@ function TitleBar({
           </Text>
         </Group>
       )}
+      <Tooltip
+        label={
+          <>
+            {browserOpen ? "Hide" : "Show"} browser <Kbd size="xs">⇧⌘B</Kbd>
+          </>
+        }
+      >
+        <ActionIcon
+          onClick={onToggleBrowser}
+          aria-label={browserOpen ? "Hide browser" : "Show browser"}
+          aria-pressed={browserOpen}
+          data-testid="toggle-browser"
+          variant={browserOpen ? "light" : "subtle"}
+        >
+          <IconBrowser size={17} />
+        </ActionIcon>
+      </Tooltip>
       <Tooltip
         label={
           <>
@@ -126,7 +159,7 @@ function StatusBar() {
 }
 
 export function App() {
-  const { run, projectId, projects, environments, set, startLive, apply } = useStore();
+  const { run, chats, projectId, projects, environments, set, startLive, openChat, apply } = useStore();
   const currentProject = projects.find((p) => p.id === projectId);
   const [settings, setSettings] = useState(false);
   const [newProject, setNewProject] = useState(false);
@@ -134,52 +167,150 @@ export function App() {
   const [knowledge, setKnowledge] = useState(false);
   const [sidebar, setSidebar] = useLocalStorage({ key: "sqa.sidebar", defaultValue: true });
   const drawerOpen = useStore((s) => !!s.selectedCaseId);
-  const lastState = useRef<string | null>(null);
+  const browserOpen = useStore((s) => s.browserOpen);
+  const toggleBrowser = () => {
+    const open = !useStore.getState().browserOpen;
+    set({ browserOpen: open });
+    rememberBrowserOpen(open);
+  };
 
   useEffect(() => onRunUpdate((id, u) => apply(id, u)), [apply]);
+  // Clicking a system notification brings the app forward on the chat that needs the user.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: openRun only uses the store and IPC.
+  useEffect(() => onFocusChat((runId) => void openRun(runId)), []);
+  // The user's own browser tabs for the project on screen.
+  useEffect(
+    () =>
+      onBrowserUpdate((pid, tabs) => {
+        if (pid === useStore.getState().projectId) set({ browserTabs: tabs as UserTab[] });
+      }),
+    [set],
+  );
+  useEffect(() => {
+    set({ browserTabs: [] });
+    call<UserTab[]>("browser:tabs", { projectId }).then((t) => set({ browserTabs: t }));
+  }, [projectId, set]);
   useEffect(() => {
     call<Provider[]>("providers:list").then((p) => set({ providers: p }));
   }, [set]);
 
-  // Tell the user when a run ends, and when it needs them.
+  // Tell the user when a chat's run ends (including chats running in the background) and when one needs them.
+  const seen = useRef(new Map<string, string>());
   useEffect(() => {
-    if (!run) return;
-    const key = `${run.runId}:${run.finished ? "done" : run.state}`;
-    if (lastState.current === key) return;
-    lastState.current = key;
-    if (run.finished)
-      notifications.show({
-        title:
-          run.state === "COMPLETED"
-            ? "Run completed"
-            : run.state === "CANCELLED"
-              ? "Run cancelled"
-              : "Run failed",
-        message: "Results and reports are ready in the panel below.",
-        color: run.state === "COMPLETED" ? "teal" : "red",
-      });
-  }, [run]);
+    for (const c of Object.values(chats)) {
+      const key = c.finished ? "done" : c.userInput || c.approval ? "waiting" : "busy";
+      const prev = seen.current.get(c.runId);
+      seen.current.set(c.runId, key);
+      if (prev === key || prev === undefined) continue;
+      const other = c.runId !== useStore.getState().viewRunId;
+      const title = c.goal.length > 60 ? `${c.goal.slice(0, 60)}…` : c.goal;
+      if (key === "done")
+        notifications.show({
+          title:
+            c.state === "COMPLETED"
+              ? "Run completed"
+              : c.state === "CANCELLED"
+                ? "Run cancelled"
+                : "Run failed",
+          message: other ? title : "The report is in the chat and in the panel below.",
+          color: c.state === "COMPLETED" ? "teal" : "red",
+        });
+      else if (key === "waiting" && other)
+        notifications.show({ title: "A chat needs you", message: title, color: "yellow" });
+    }
+  }, [chats]);
+
+  // Only the chat on screen shows its browser; the others keep running hidden.
+  const viewRunId = useStore((s) => s.viewRunId);
+  useEffect(() => {
+    void call("runs:show", { runId: viewRunId, projectId });
+  }, [viewRunId, projectId]);
 
   useHotkeys([
     ["mod+b", () => setSidebar((v) => !v)],
+    ["mod+shift+b", () => toggleBrowser()],
     ["mod+comma", () => setSettings(true)],
     ["mod+n", () => setNewProject(true)],
+    ["mod+shift+o", () => newChat()],
   ]);
 
+  const newChat = () => set({ viewRunId: null, selectedCaseId: null });
+
+  /** Opens a chat from history, with its whole conversation. */
+  const openRun = async (runId: string) => {
+    try {
+      openChat(await call<ChatHistory>("runs:chat", { runId }));
+    } catch (e) {
+      notifications.show({ title: "Could not open the chat", message: (e as Error).message, color: "red" });
+    }
+  };
+
+  /**
+   * The composer's send: a new chat starts a run; a running chat gets the message (an answer, a one-time code, or
+   * more instructions); an ended chat continues with it as a follow-up, keeping its history and files.
+   */
   const start = async (goal: string, extra: StartExtras = { attachments: [], mentions: [], names: [] }) => {
-    const env = environments[0];
-    if (!projectId || !env) throw new Error("Create a project with a target URL first.");
-    const selection = useStore.getState().selection;
-    if (!selection) throw new Error("Add a model provider in Settings first.");
-    const r = await call<{ runId: string }>("runs:start", {
-      projectId,
-      environmentId: env.id,
-      providerId: selection.providerId,
-      model: selection.model,
-      goal,
+    const mode = useStore.getState().mode;
+    const files = {
       ...(extra.attachments.length ? { attachments: extra.attachments } : {}),
       ...(extra.mentions.length ? { mentions: extra.mentions } : {}),
+    };
+    const current = useStore.getState().run;
+    if (current && !current.finished) {
+      const r = await call<{ delivered: string }>("runs:message", {
+        runId: current.runId,
+        text: goal,
+        ...files,
+      });
+      // A one-time code sent in chat is a secret: the chat shows it masked, like the page field would.
+      const shown = r.delivered === "code" ? "•".repeat(Math.min(goal.trim().length, 12)) : goal;
+      useStore.setState((st) => {
+        const c = st.chats[current.runId];
+        if (!c) return st;
+        const chat = {
+          ...c,
+          feed: [
+            ...c.feed,
+            {
+              kind: "message" as const,
+              role: "user" as const,
+              text: shown,
+              at: Date.now(),
+              ...(extra.names.length ? { attachments: extra.names } : {}),
+            },
+          ],
+        };
+        return { chats: { ...st.chats, [c.runId]: chat }, run: st.viewRunId === c.runId ? chat : st.run };
+      });
+      return;
+    }
+    if (current?.finished) {
+      const selection = useStore.getState().selection;
+      if (!selection) throw new Error("Add a model provider in Settings first.");
+      const r = await call<{ runId: string }>("runs:continue", {
+        runId: current.runId,
+        providerId: selection.providerId,
+        model: selection.model,
+        mode,
+        text: goal,
+        ...files,
+      });
+      startLive(r.runId, goal, extra.names);
+      return;
+    }
+    const selection = useStore.getState().selection;
+    if (!selection) throw new Error("Add a model provider in Settings first.");
+    // Main picks the site from the address in the goal or the page open in the browser.
+    const r = await call<{ runId: string }>("runs:start", {
+      projectId,
+      providerId: selection.providerId,
+      model: selection.model,
+      mode,
+      goal,
+      ...files,
     });
+    // The project's environment may have been created or re-pointed for this run.
+    call<Environment[]>("projects:environments", { projectId }).then((e) => set({ environments: e }));
     // The run may already have emitted updates; the store replays them, and the panels re-read stored state.
     startLive(r.runId, goal, extra.names);
   };
@@ -192,19 +323,22 @@ export function App() {
       providerId: selection.providerId,
       model: selection.model,
     });
-    const goal = (await call<{ goal: string }>("runs:detail", { runId })).goal;
-    startLive(r.runId, goal);
+    const history = await call<ChatHistory>("runs:chat", { runId });
+    startLive(r.runId, "", undefined, history);
   };
 
   const live = run && !run.finished;
   const obscured =
     newProject || editProject || settings || knowledge || drawerOpen || !!(live && run.approval);
+  // Without the browser, the right side holds the run's cases and evidence; a new chat gives the conversation it all.
+  const side = browserOpen || !!run;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100vh" }}>
       <TitleBar
         sidebar={sidebar}
         onToggleSidebar={() => setSidebar((v) => !v)}
+        onToggleBrowser={toggleBrowser}
         onSettings={() => setSettings(true)}
       />
       <div style={{ flex: 1, minHeight: 0, display: "flex", gap: 8, padding: "0 8px" }}>
@@ -214,24 +348,43 @@ export function App() {
               onNewProject={() => setNewProject(true)}
               onEditProject={() => setEditProject(true)}
               onKnowledge={() => setKnowledge(true)}
+              onOpenRun={openRun}
+              onNewChat={newChat}
             />
           </div>
         )}
-        <Splitter style={{ flex: 1, minWidth: 0 }} lineSize={8} handleColor="transparent">
-          <Splitter.Pane defaultSize={34} min="300px">
-            <Conversation onStart={start} onManageModels={() => setSettings(true)} />
-          </Splitter.Pane>
-          <Splitter.Pane defaultSize={66} min="420px">
-            <Splitter orientation="vertical" h="100%" lineSize={8} handleColor="transparent">
-              <Splitter.Pane defaultSize={58} min="200px">
-                <BrowserPane obscured={obscured} />
-              </Splitter.Pane>
-              <Splitter.Pane defaultSize={42} min="160px">
+        {side ? (
+          <Splitter
+            key={browserOpen ? "browser" : "panels"}
+            style={{ flex: 1, minWidth: 0 }}
+            lineSize={8}
+            handleColor="transparent"
+          >
+            <Splitter.Pane defaultSize={browserOpen ? 34 : 50} min="300px">
+              <Conversation onStart={start} onNewChat={newChat} onManageModels={() => setSettings(true)} />
+            </Splitter.Pane>
+            <Splitter.Pane defaultSize={browserOpen ? 66 : 50} min={browserOpen ? "420px" : "320px"}>
+              {browserOpen ? (
+                <Splitter orientation="vertical" h="100%" lineSize={8} handleColor="transparent">
+                  <Splitter.Pane defaultSize={58} min="200px">
+                    <BrowserPane obscured={obscured} />
+                  </Splitter.Pane>
+                  <Splitter.Pane defaultSize={42} min="160px">
+                    <RunPanels onResume={resume} />
+                  </Splitter.Pane>
+                </Splitter>
+              ) : (
                 <RunPanels onResume={resume} />
-              </Splitter.Pane>
-            </Splitter>
-          </Splitter.Pane>
-        </Splitter>
+              )}
+            </Splitter.Pane>
+          </Splitter>
+        ) : (
+          <div style={{ flex: 1, minWidth: 0, display: "flex", justifyContent: "center" }}>
+            <div style={{ width: "100%", maxWidth: 860, minHeight: 0 }}>
+              <Conversation onStart={start} onNewChat={newChat} onManageModels={() => setSettings(true)} />
+            </div>
+          </div>
+        )}
       </div>
       <StatusBar />
       <ApprovalDialog />
