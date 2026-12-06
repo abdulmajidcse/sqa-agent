@@ -1,13 +1,7 @@
 import type { ModelCapabilities } from "@sqa/shared";
 import { z } from "zod";
 
-export const PROVIDER_TYPES = [
-  "mock",
-  "anthropic",
-  "anthropic_compatible",
-  "openai_responses",
-  "openai_compatible",
-] as const;
+export const PROVIDER_TYPES = ["mock", "anthropic", "openai", "openrouter"] as const;
 export const ProviderType = z.enum(PROVIDER_TYPES);
 export type ProviderType = z.infer<typeof ProviderType>;
 
@@ -27,8 +21,8 @@ export const ProviderConfig = z.object({
 export type ProviderConfig = z.infer<typeof ProviderConfig>;
 
 /**
- * Providers the user can add. They are plain configurations, not separate code paths. The mock provider is not
- * offered: it exists for tests and is only available when the app runs with `SQA_ENABLE_MOCK=1`.
+ * Providers the user can add. Every one runs through LangChain (`LangChainProvider`); the UI names only the provider.
+ * The mock provider is not offered: it exists for tests and is only available when the app runs with `SQA_ENABLE_MOCK=1`.
  */
 export const PROVIDER_PRESETS: {
   label: string;
@@ -42,18 +36,18 @@ export const PROVIDER_PRESETS: {
     type: "anthropic",
     baseUrl: null,
     model: "claude-opus-5-5",
-    note: "Anthropic Messages API",
+    note: "Claude models, or an Anthropic-compatible gateway",
   },
   {
     label: "OpenAI",
-    type: "openai_responses",
+    type: "openai",
     baseUrl: "https://api.openai.com/v1",
     model: "gpt-6.2-astra",
-    note: "OpenAI Responses API",
+    note: "GPT models through the Responses API",
   },
   {
     label: "OpenRouter",
-    type: "openai_compatible",
+    type: "openrouter",
     baseUrl: "https://openrouter.ai/api/v1",
     model: "anthropic/claude-opus-5.5",
     note: "Many models through one key",
@@ -77,41 +71,30 @@ export const DEFAULT_CAPABILITIES: Record<ProviderType, ModelCapabilities> = {
     structuredOutput: true,
     vision: true,
     imageInput: true,
-    fileInput: true,
-    streaming: true,
+    fileInput: false,
+    streaming: false,
     parallelToolCalls: true,
     promptCaching: true,
     maxContextTokens: 1_000_000,
   },
-  anthropic_compatible: {
-    toolCalling: true,
-    structuredOutput: false,
-    vision: true,
-    imageInput: true,
-    fileInput: false,
-    streaming: true,
-    parallelToolCalls: true,
-    promptCaching: false,
-    maxContextTokens: 200_000,
-  },
-  openai_responses: {
+  openai: {
     toolCalling: true,
     structuredOutput: true,
     vision: true,
     imageInput: true,
-    fileInput: true,
-    streaming: true,
+    fileInput: false,
+    streaming: false,
     parallelToolCalls: true,
     promptCaching: true,
     maxContextTokens: 400_000,
   },
-  openai_compatible: {
+  openrouter: {
     toolCalling: true,
     structuredOutput: false,
     vision: false,
     imageInput: false,
     fileInput: false,
-    streaming: true,
+    streaming: false,
     parallelToolCalls: true,
     promptCaching: false,
     maxContextTokens: 128_000,

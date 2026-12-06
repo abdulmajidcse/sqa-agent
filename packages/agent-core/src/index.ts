@@ -5,5 +5,6 @@ export * from "./harness/run-factory";
 export * from "./recovery";
 export * from "./runtime";
 export * from "./state-machine";
+export * from "./team";
 export * from "./tools";
 export { validateReadOnlySql } from "./tools/api";

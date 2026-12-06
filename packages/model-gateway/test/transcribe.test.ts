@@ -27,7 +27,7 @@ afterAll(() => new Promise((r) => server.close(r)));
 const cfg = (over: Partial<ProviderConfig> = {}): ProviderConfig => ({
   id: "p1",
   displayName: "OpenAI",
-  type: "openai_responses",
+  type: "openai",
   baseUrl: base,
   model: "gpt-6.2-astra",
   apiKeyRef: "k",
@@ -59,17 +59,19 @@ describe("transcribe", () => {
   });
 
   it("sends OpenRouter's JSON body with base64 audio and a vendor-prefixed model", async () => {
-    const r = await transcribe(cfg({ type: "openai_compatible" }), "sk-or", {
+    const r = await transcribe(cfg({ type: "openrouter" }), "sk-or", {
       audio,
       mimeType: "audio/ogg",
       style: "json",
     });
     expect(r.text).toBe("open the login page");
     expect(JSON.parse(last.body.toString())).toEqual({
-      model: "gpt-transcribe",
+      model: "openai/gpt-transcribe",
       input_audio: { data: audio.toString("base64"), format: "ogg" },
     });
-    expect(transcriptionModel({ baseUrl: "https://openrouter.ai/api/v1" })).toBe("openai/gpt-transcribe");
+    expect(transcriptionModel({ type: "openai", baseUrl: "https://openrouter.ai/api/v1" })).toBe(
+      "openai/gpt-transcribe",
+    );
   });
 
   it("refuses Anthropic providers, unknown formats and empty recordings, and reports HTTP errors", async () => {

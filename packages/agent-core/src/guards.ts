@@ -16,11 +16,18 @@ export interface Budgets {
   wrapUpTurns: number;
   /** History beyond the first message is compacted into a summary when it grows past this many characters. */
   compactAtChars: number;
+  /**
+   * How many times a run that still has open cases, and made progress, continues by itself past a step, turn or token
+   * limit (each time with a fresh allowance and compacted history), so a full QA pass finishes in one go.
+   */
+  maxExtensions: number;
 }
 
 /**
- * Limits are generous: a full QA pass can take hundreds of steps, and history compaction keeps each turn's input
- * bounded. Reaching one does not cut the run off; the agent gets a few turns to wrap up and report.
+ * Limits per allowance. A full QA pass can take hundreds of steps: while cases are open and the run makes progress it
+ * continues past a step, turn or token limit with a fresh allowance (`maxExtensions`). Otherwise reaching one does not
+ * cut the run off; the agent gets a few turns to wrap up and report. Input tokens count what they cost: a prompt-cache
+ * read counts a tenth of a token (`billedInput`).
  */
 export const DEFAULT_BUDGETS: Budgets = {
   maxSteps: 1000,
@@ -34,8 +41,16 @@ export const DEFAULT_BUDGETS: Budgets = {
   maxProviderRetries: 5,
   toolTimeoutMs: 120_000,
   wrapUpTurns: 6,
-  compactAtChars: 320_000,
+  // About 40k tokens: each turn resends the history, so a smaller history is cheaper and faster on every turn.
+  compactAtChars: 160_000,
+  maxExtensions: 8,
 };
+
+/** Input tokens weighted by price: cache reads cost about a tenth of uncached input on Anthropic and OpenAI. */
+export function billedInput(usage: { inputTokens: number; cacheReadTokens?: number }) {
+  const read = usage.cacheReadTokens ?? 0;
+  return Math.max(0, usage.inputTokens - read) + Math.ceil(read / 10);
+}
 
 /** Key identifying "the same action on the same page": tool + arguments + URL. */
 export function actionKey(tool: string, args: unknown, url: string) {

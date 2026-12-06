@@ -77,6 +77,25 @@ describe("browser runtime against the demo target", () => {
     expect(await tab.textPresent("Invalid email or password")).toBe(true);
   });
 
+  it("reports where the agent types and clicks, for the cursor drawn over the page", async () => {
+    const pointers: { kind: string; x: number; y: number }[] = [];
+    session.on((e) => {
+      if (e.type === "pointer") pointers.push(e.pointer);
+    });
+    const tab = session.forAgent();
+    await tab.navigate(`${demo.url}/login`);
+    const obs = await session.observe();
+    await tab.fill(byName(obs, "Email").id, "qa.user@example.test");
+    await tab.click(byName(obs, "Sign in").id);
+    expect(pointers.map((p) => p.kind)).toEqual(["type", "click"]);
+    // The point is the element's centre in the viewport, which is where the click event lands.
+    for (const p of pointers) {
+      expect(p.x).toBeGreaterThan(0);
+      expect(p.y).toBeGreaterThan(0);
+    }
+    expect(pointers[1]!.y).toBeGreaterThan(pointers[0]!.y);
+  });
+
   it("completes login with OTP and captures the dashboard console error and failed request", async () => {
     const obs = await login();
     expect(obs.url).toContain("/dashboard");

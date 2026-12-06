@@ -7,6 +7,8 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
+    "@langchain/core": "1.5.1",
+    "@langchain/langgraph": "1.7.6",
     "@sqa/browser-runtime": "workspace:*",
     "@sqa/evidence-service": "workspace:*",
     "@sqa/model-gateway": "workspace:*",

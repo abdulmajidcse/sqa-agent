@@ -285,7 +285,7 @@ function Providers() {
                     )}
                   </Group>
                   <Text size="xs" c="var(--app-text-3)">
-                    {p.model} · {p.type.replaceAll("_", " ")} ·{" "}
+                    {p.model} · {PROVIDER_NAMES[p.type] ?? p.type} ·{" "}
                     {p.type === "mock" ? "offline" : p.apiKeyRef ? "key stored" : "no key"}
                   </Text>
                 </div>
@@ -416,6 +416,13 @@ function Providers() {
     </Stack>
   );
 }
+
+const PROVIDER_NAMES: Record<string, string> = {
+  anthropic: "Anthropic",
+  openai: "OpenAI",
+  openrouter: "OpenRouter",
+  mock: "Mock",
+};
 
 function Appearance() {
   const { colorScheme, setColorScheme } = useMantineColorScheme();

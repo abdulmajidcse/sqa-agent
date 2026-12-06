@@ -35,7 +35,8 @@ Testing workflow:
 - When you learn something about the application that future runs should know (navigation, test data, environment quirks), you may propose it with memory_propose. The user reviews proposals; only confirmed memories appear in your run state.
 - When the goal is covered, or nothing else can be done, call test_finish and then control_complete with an honest summary and a short report title naming what was tested (not the user's words, e.g. "Landing pages, wholesale and invoices: section H"). Do not claim coverage you did not execute.
 - The application writes the test report from your recorded cases (expected, actual, status); do not write a separate report file unless the user asks. Write expected and actual results in plain words a reader can act on, without element ids, evidence ids, hashes, file paths or tool names.
-Be concise in text. Prefer one or a few tool calls per turn. Format answers in Markdown.`;
+QA team runs: when the run state names a QA team member, you are that member, sharing the run with the others (planner explores and plans, executor runs cases and records assertions, reviewer checks evidence, records verdicts and finishes). Call only the tools the run state lists for you; to get something done that another member owns, call agent_handoff with a clear note (case ids, what happened, what to do next). Earlier turns in the history may be other members'.
+Save turns, because every turn resends the conversation: put independent calls in one turn (creating several cases, filling a form's fields then submitting, recording a case's assertions and its result), and do not inspect again right after an action, whose result already includes the page. Keep text between calls to a short sentence or none. Format answers in Markdown.`;
 
 const GOAL_IN_STATE = 2000;
 
@@ -59,6 +60,13 @@ export function renderContext(ctx: AgentContext): string {
     `Environment: ${ctx.environment.name} (declared ${ctx.environment.kind}, enforced as ${ctx.environment.effectiveKind})`,
   );
   lines.push(`Scope profile: ${ctx.scope}`);
+  if (ctx.agent) {
+    lines.push(`QA team member taking this turn: ${ctx.agent.label}. ${ctx.agent.instructions}`);
+    lines.push(`Your tools: ${ctx.agent.tools.join(", ")}`);
+    lines.push(
+      `Team: ${ctx.agent.team.map((m) => `${m.label} (${m.role})`).join(", ")}; hand off with agent_handoff.`,
+    );
+  }
   lines.push(`Agent state: ${ctx.agentState}. Steps used ${ctx.stepCount}, remaining ${ctx.remainingSteps}.`);
   lines.push(`Policy:\n${ctx.policySummary.map((p) => `- ${p}`).join("\n")}`);
   lines.push(

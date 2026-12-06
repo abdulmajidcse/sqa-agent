@@ -34,6 +34,8 @@ export type FeedItem =
       role: "assistant" | "system" | "user";
       text: string;
       at: number;
+      /** The QA team member that wrote an assistant message. */
+      agent?: string;
       /** Names of files and documents sent with the message. */
       attachments?: string[];
     }
@@ -91,6 +93,22 @@ export const rememberBrowserOpen = (open: boolean) => {
 /** Whether a page address means the agent is working on a site the user would want to watch. */
 export const isSiteUrl = (url: string) => /^https?:\/\//i.test(url);
 
+/** One agent, or the QA team (planner, executor, reviewer) for site testing. */
+export type AgentSetup = "single" | "team";
+const AGENTS_KEY = "sqa.agents";
+const savedAgents = (): AgentSetup => {
+  try {
+    return localStorage.getItem(AGENTS_KEY) === "team" ? "team" : "single";
+  } catch {
+    return "single";
+  }
+};
+export const rememberAgents = (a: AgentSetup) => {
+  try {
+    localStorage.setItem(AGENTS_KEY, a);
+  } catch {}
+};
+
 export const rememberMode = (m: ActionMode) => {
   try {
     localStorage.setItem(MODE_KEY, m);
@@ -137,6 +155,8 @@ interface Store {
   selection: { providerId: string; model: string } | null;
   /** Mode the next message runs in, picked in the composer (Auto: no approvals). */
   mode: ActionMode;
+  /** Agents for the next new or continued chat, picked in the composer. */
+  agents: AgentSetup;
   /** The user's own browser tabs for the current project. */
   browserTabs: UserTab[];
   /**
@@ -202,6 +222,7 @@ export const useStore = create<Store>((set, get) => {
     providers: [],
     selection: null,
     mode: savedMode(),
+    agents: savedAgents(),
     browserTabs: [],
     browserOpen: savedBrowserOpen(),
     chats: {},
@@ -268,7 +289,13 @@ export const useStore = create<Store>((set, get) => {
           if (u.controller === "user" && get().viewRunId === runId) set({ browserOpen: true });
           break;
         case "message":
-          push({ kind: "message", role: u.role, text: u.text, at: Date.now() });
+          push({
+            kind: "message",
+            role: u.role,
+            text: u.text,
+            at: Date.now(),
+            ...(u.agent ? { agent: u.agent } : {}),
+          });
           break;
         case "tool": {
           const idx = run.feed.findIndex((f) => f.kind === "tool" && f.stepId === u.stepId);

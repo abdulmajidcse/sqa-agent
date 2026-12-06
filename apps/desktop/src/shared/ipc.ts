@@ -2,6 +2,12 @@ import { ActionMode, EnvironmentKind, ScopeProfile } from "@sqa/shared";
 import { z } from "zod";
 import { type InvokeChannel, MAX_ATTACHMENTS, MAX_GOAL_LENGTH } from "./channels";
 
+/** One agent or the QA team (agent-core's AgentSetup). */
+export const AgentSetup = z.enum(["single", "team"]);
+
+/** Provider types (model-gateway's PROVIDER_TYPES; a type check in ipc-handlers keeps them in step). */
+export const PROVIDER_TYPES = ["mock", "anthropic", "openai", "openrouter"] as const;
+
 /** Base64 of the largest file a paste or drop may carry (30 MB, the document limit). */
 const MAX_ATTACHMENT_BASE64 = Math.ceil((30 * 1024 * 1024) / 3) * 4;
 const MAX_VOICE_BASE64 = Math.ceil((24 * 1024 * 1024) / 3) * 4;
@@ -79,7 +85,7 @@ export const invokeSchemas = {
     .object({
       id: Id.optional(),
       displayName: z.string().min(1).max(100),
-      type: z.enum(["mock", "anthropic", "anthropic_compatible", "openai_responses", "openai_compatible"]),
+      type: z.enum(PROVIDER_TYPES),
       baseUrl: Url.nullable(),
       model: z.string().min(1).max(200),
       apiKeyRef: z.string().min(1).max(100).nullable(),
@@ -94,9 +100,7 @@ export const invokeSchemas = {
   "providers:models": z
     .object({
       id: Id.optional(),
-      type: z
-        .enum(["mock", "anthropic", "anthropic_compatible", "openai_responses", "openai_compatible"])
-        .optional(),
+      type: z.enum(PROVIDER_TYPES).optional(),
       baseUrl: Url.nullable().optional(),
       apiKey: z.string().max(10_000).optional(),
     })
@@ -181,6 +185,8 @@ export const invokeSchemas = {
       mode: ActionMode.optional(),
       /** Model chosen in the composer; overrides the provider's saved model for this run only. */
       model: z.string().min(1).max(200).optional(),
+      /** One agent or the QA team (planner, executor, reviewer), chosen in the composer. */
+      agents: AgentSetup.optional(),
       goal: z.string().min(3).max(MAX_GOAL_LENGTH),
       /** Tokens returned by `attachments:pick`. */
       attachments: z.array(Id).max(MAX_ATTACHMENTS).optional(),
@@ -244,6 +250,7 @@ export const invokeSchemas = {
       providerId: Id,
       model: z.string().min(1).max(200).optional(),
       mode: ActionMode.optional(),
+      agents: AgentSetup.optional(),
       text: z.string().min(1).max(MAX_GOAL_LENGTH),
       attachments: z.array(Id).max(MAX_ATTACHMENTS).optional(),
       mentions: z.array(Id).max(MAX_ATTACHMENTS).optional(),

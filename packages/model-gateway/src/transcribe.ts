@@ -1,10 +1,7 @@
 import { type ProviderConfig, ProviderError } from "./config";
 
 /** Provider types that can turn speech into text (Anthropic's API has no speech-to-text endpoint). */
-export const TRANSCRIPTION_TYPES: readonly ProviderConfig["type"][] = [
-  "openai_responses",
-  "openai_compatible",
-];
+export const TRANSCRIPTION_TYPES: readonly ProviderConfig["type"][] = ["openai", "openrouter"];
 
 export const canTranscribe = (type: ProviderConfig["type"]) => TRANSCRIPTION_TYPES.includes(type);
 
@@ -20,8 +17,10 @@ const isOpenRouter = (baseUrl: string | null | undefined) => {
 };
 
 /** The speech model used for a provider: OpenRouter names models by vendor. */
-export function transcriptionModel(config: Pick<ProviderConfig, "baseUrl">) {
-  return isOpenRouter(config.baseUrl) ? "openai/gpt-transcribe" : "gpt-transcribe";
+export function transcriptionModel(config: Pick<ProviderConfig, "baseUrl" | "type">) {
+  return config.type === "openrouter" || isOpenRouter(config.baseUrl)
+    ? "openai/gpt-transcribe"
+    : "gpt-transcribe";
 }
 
 const FORMATS: Record<string, string> = {
@@ -75,8 +74,11 @@ export async function transcribe(
     throw new ProviderError("the recording is too long to transcribe", "bad_request", false);
   const format = audioFormat(input.mimeType);
   const model = transcriptionModel(config);
-  const base = (config.baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
-  const style = input.style ?? (isOpenRouter(config.baseUrl) ? "json" : "multipart");
+  const router = config.type === "openrouter" || isOpenRouter(config.baseUrl);
+  const base = (
+    config.baseUrl ?? (router ? "https://openrouter.ai/api/v1" : "https://api.openai.com/v1")
+  ).replace(/\/+$/, "");
+  const style = input.style ?? (router ? "json" : "multipart");
   const headers: Record<string, string> = {
     ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
     ...config.customHeaders,

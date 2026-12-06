@@ -66,6 +66,8 @@ export const AgentMessage = z.discriminatedUnion("role", [
     text: z.string().optional(),
     toolCalls: z.array(ToolCall).optional(),
     replay: ProviderReplay.optional(),
+    /** The QA team member that took this turn (see AgentContext.agent); absent for a single agent. */
+    agent: z.string().max(40).optional(),
   }),
   z.object({ role: z.literal("tool"), results: z.array(ToolResult), context: z.string().optional() }),
 ]);
@@ -106,6 +108,17 @@ export interface AgentContext {
   workspace?: string;
   /** The task list in the goal or its files: how many items, and which have no case yet (ids or titles). */
   brief?: { total: number; uncovered: string[] };
+  /**
+   * In a QA team run: the member taking this turn, what it does, the tools it may call and the whole team (so a member
+   * can hand off with `agent_handoff` to the one that owns a tool). Providers render only the role and instructions.
+   */
+  agent?: {
+    role: string;
+    label: string;
+    instructions: string;
+    tools: string[];
+    team: { role: string; label: string; tools: string[] }[];
+  };
   stepCount: number;
   remainingSteps: number;
 }

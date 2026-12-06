@@ -34,6 +34,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { MAX_ATTACHMENTS, MAX_GOAL_LENGTH } from "../../../shared/channels";
 import { call } from "../api";
 import { type FeedItem, type UserTab, useStore } from "../store";
+import { AgentsMenu } from "./AgentsMenu";
 import {
   AttachButton,
   AttachmentChips,
@@ -129,7 +130,17 @@ function openLink(url: string) {
   );
 }
 
-function Message({ role, text, attachments }: { role: string; text: string; attachments?: string[] }) {
+function Message({
+  role,
+  text,
+  attachments,
+  agent,
+}: {
+  role: string;
+  text: string;
+  attachments?: string[];
+  agent?: string;
+}) {
   if (role === "user")
     return (
       <Stack gap={4} align="flex-end" my={6} className="rise">
@@ -172,6 +183,11 @@ function Message({ role, text, attachments }: { role: string; text: string; atta
         <IconSparkles size={13} />
       </div>
       <div style={{ minWidth: 0, flex: 1 }} data-testid="assistant-message">
+        {agent && (
+          <Text size="xs" fw={600} c="var(--app-text-3)" mb={2} data-testid="message-agent">
+            {agent}
+          </Text>
+        )}
         <Markdown text={text} onLink={openLink} />
       </div>
     </Group>
@@ -515,6 +531,7 @@ export function Conversation({
                   role={item.role}
                   text={item.text}
                   attachments={item.attachments}
+                  agent={item.agent}
                 />
               ) : item.kind === "event" && item.event === "report_generated" ? (
                 <ReportCard key={`r${item.at}`} runId={run.runId} />
@@ -663,6 +680,7 @@ export function Conversation({
           <Group gap={4} pl={4} pt={2}>
             <AttachButton onPicked={attach} />
             <ModeMenu />
+            <AgentsMenu disabled={active} />
             <WorkspaceMenu />
             <ErrorBoundary label="Model menu">
               <ModelMenu disabled={active} onManage={onManageModels} />

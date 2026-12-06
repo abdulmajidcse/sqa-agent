@@ -7,7 +7,9 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "1.14.0",
+    "@langchain/anthropic": "1.6.7",
+    "@langchain/core": "1.5.1",
+    "@langchain/openai": "1.8.6",
     "@sqa/shared": "workspace:*",
     "zod": "4.6.7"
   }

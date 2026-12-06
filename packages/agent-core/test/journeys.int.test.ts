@@ -105,6 +105,7 @@ async function runJourney(
   path = "/",
   reuse?: Awaited<ReturnType<typeof setup>>,
   provider?: import("@sqa/shared").ModelProvider,
+  agents?: "single" | "team",
 ) {
   const { repos, credentials, project, env } = reuse ?? (await setup(kind, true, path));
   const approvals: ApprovalRequest[] = [];
@@ -120,6 +121,7 @@ async function runJourney(
     providerConfigId: live ? "live" : "mock",
     providerLabel: live?.label ?? "Deterministic mock (mock-sqa-1)",
     provider: live?.provider ?? provider ?? new MockProvider(),
+    ...(agents ? { agents } : {}),
     budgets: live?.budgets,
     system: SYSTEM_PROMPT,
     goal,
@@ -372,7 +374,7 @@ function liveProvider(): Live {
       {
         id: "live",
         displayName: "live",
-        type: liveBaseUrl ? "anthropic_compatible" : "anthropic",
+        type: "anthropic",
         baseUrl: liveBaseUrl,
         model: liveModel,
         apiKeyRef: null,
@@ -448,6 +450,99 @@ describe.skipIf(!liveKey)("live model: journeys on the local demo and simulated 
       expect(state).toBe("COMPLETED");
       expect(demo.state.orders.find((o) => o.id === "ORD-1001")!.status).toBe("Pending");
       expect(demo.state.orders.every((o) => !o.customer.startsWith("QA-AUTO"))).toBe(true);
+      const json = JSON.parse(readFileSync(join(dir, "reports", runId, "report.json"), "utf8"));
+      expect(json.reconciliation.ok).toBe(true);
+    },
+    25 * 60_000,
+  );
+
+  it(
+    "login journey as a QA team: members keep to their tools, the reviewer records every verdict",
+    async () => {
+      const { state, detail, updates, repos, runId } = await runJourney(
+        "Test the complete login flow and give me a report.",
+        "local",
+        undefined,
+        liveProvider(),
+        "/",
+        undefined,
+        undefined,
+        "team",
+      );
+      usageOf(updates);
+      await trailOf(repos, runId);
+      await teamSummary(repos, runId);
+      expect(state).toBe("COMPLETED");
+      expect(detail.agents).toBe("team");
+      expect(detail.cases.length).toBeGreaterThan(0);
+      const calls = await callsByMember(repos, runId);
+      const by = (tool: string) => new Set(calls.filter((c) => c.tool === tool).map((c) => c.agent));
+      // Ownership is enforced by the runtime, so a verdict can only come from the reviewer.
+      for (const a of by("test_record_result")) expect(a).toBe("reviewer");
+      expect((await repos.events.byType(runId, "agent_turn")).length).toBeGreaterThan(0);
+      const all = JSON.stringify(detail) + JSON.stringify(await repos.events.list(runId));
+      expect(all).not.toContain("Correct-Horse-9");
+      const json = JSON.parse(readFileSync(join(dir, "reports", runId, "report.json"), "utf8"));
+      expect(json.reconciliation.ok).toBe(true);
+    },
+    25 * 60_000,
+  );
+});
+
+/** Which member made each tool call, read back from the checkpointed transcript. */
+async function callsByMember(repos: import("@sqa/storage").Repositories, runId: string) {
+  const messages = (await repos.events.byType(runId, "transcript")).flatMap(
+    (e) => (e.payload as { messages: import("@sqa/shared").AgentMessage[] }).messages,
+  );
+  const calls: { agent: string; tool: string }[] = [];
+  for (const m of messages)
+    if (m.role === "assistant")
+      for (const c of m.toolCalls ?? []) calls.push({ agent: m.agent ?? "", tool: c.name });
+  return calls;
+}
+
+/** Prints turns per member, handoffs and rejected calls, to compare a team run with one agent. */
+async function teamSummary(repos: import("@sqa/storage").Repositories, runId: string) {
+  const calls = await callsByMember(repos, runId);
+  const perMember: Record<string, number> = {};
+  for (const c of calls) perMember[c.agent] = (perMember[c.agent] ?? 0) + 1;
+  const handoffs = (await repos.events.byType(runId, "agent_turn")).length;
+  const rejected = (await repos.events.byType(runId, "tool_rejected")).length;
+  console.log(
+    `[live] team calls per member ${JSON.stringify(perMember)}, ${handoffs} turns, ${rejected} rejected`,
+  );
+}
+
+/**
+ * The same live journeys through LangChain's ChatAnthropic, against the same key and base URL. Skipped unless
+ * SQA_LIVE_ANTHROPIC_KEY is set. Runs as a QA team, so it covers both LangChain parts at once: the model through
+ * `LangChainProvider` and the turn order through the LangGraph router.
+ */
+describe.skipIf(!liveKey)("live model through LangChain: QA team on the local demo", () => {
+  it(
+    "login journey: the LangChain provider drives the team, verdicts come only from the reviewer, nothing leaks",
+    async () => {
+      const live = liveProvider();
+      const { state, detail, updates, repos, runId } = await runJourney(
+        "Test the complete login flow and give me a report.",
+        "local",
+        undefined,
+        live,
+        "/",
+        undefined,
+        undefined,
+        "team",
+      );
+      usageOf(updates);
+      await trailOf(repos, runId);
+      await teamSummary(repos, runId);
+      expect(state).toBe("COMPLETED");
+      expect(detail.cases.length).toBeGreaterThan(0);
+      expect(detail.steps.some((s) => s.tool.startsWith("browser_"))).toBe(true);
+      for (const c of await callsByMember(repos, runId))
+        if (c.tool === "test_record_result") expect(c.agent).toBe("reviewer");
+      const all = JSON.stringify(detail) + JSON.stringify(await repos.events.list(runId));
+      expect(all).not.toContain("Correct-Horse-9");
       const json = JSON.parse(readFileSync(join(dir, "reports", runId, "report.json"), "utf8"));
       expect(json.reconciliation.ok).toBe(true);
     },
@@ -540,6 +635,236 @@ describe("crash recovery", () => {
     expect((await repos.events.byType(runId, "recovered")).length).toBe(1);
     const json = JSON.parse(readFileSync(join(dir, "reports", runId, "report.json"), "utf8"));
     expect(json.reconciliation.ok).toBe(true);
+  }, 180_000);
+});
+
+describe("QA team: planner, executor and reviewer", () => {
+  /** Which member took each tool call, read back from the checkpointed transcript. */
+  async function turnsByMember(repos: import("@sqa/storage").Repositories, runId: string) {
+    const messages = (await repos.events.byType(runId, "transcript")).flatMap(
+      (e) => (e.payload as { messages: import("@sqa/shared").AgentMessage[] }).messages,
+    );
+    const calls: { agent: string; tool: string }[] = [];
+    for (const m of messages)
+      if (m.role === "assistant")
+        for (const c of m.toolCalls ?? []) calls.push({ agent: m.agent ?? "", tool: c.name });
+    return calls;
+  }
+
+  it("splits the login journey by role: the reviewer, not the executor, records every verdict", async () => {
+    const { state, detail, updates, repos, runId } = await runJourney(
+      "Test the complete login flow and give me a report.",
+      "local",
+      undefined,
+      undefined,
+      "/",
+      undefined,
+      undefined,
+      "team",
+    );
+    expect(state).toBe("COMPLETED");
+    expect(detail.agents).toBe("team");
+    // Same outcome as the single agent.
+    expect(Object.fromEntries(detail.cases.map((c) => [c.title, c.status]))).toEqual({
+      "Sign-in with empty fields is rejected": "PASS",
+      "Sign-in with a wrong password is rejected": "PASS",
+      "Sign-in with valid credentials succeeds": "PASS",
+      "Sign out returns to the sign-in page": "PASS",
+    });
+    const calls = await turnsByMember(repos, runId);
+    // Every turn belongs to a member, and each tool was called only by a member that owns it.
+    expect(calls.every((c) => ["planner", "executor", "reviewer"].includes(c.agent))).toBe(true);
+    const by = (tool: string) => new Set(calls.filter((c) => c.tool === tool).map((c) => c.agent));
+    expect(by("test_create_case")).toEqual(new Set(["planner"]));
+    expect(by("test_record_result")).toEqual(new Set(["reviewer"]));
+    expect(by("control_complete")).toEqual(new Set(["reviewer"]));
+    expect([...by("browser_click")].every((a) => a !== "reviewer")).toBe(true);
+    // Handoffs went through the router, are logged, and show in the chat.
+    const turns = (await repos.events.byType(runId, "agent_turn")).map(
+      (e) => e.payload as { from: string; to: string },
+    );
+    expect(turns[0]).toMatchObject({ from: "planner", to: "executor" });
+    expect(turns.some((t) => t.from === "executor" && t.to === "reviewer")).toBe(true);
+    expect(turns.some((t) => t.from === "reviewer" && t.to === "executor")).toBe(true);
+    expect(updates.some((u) => u.type === "message" && /^Planner → Executor/.test(u.text))).toBe(true);
+    // Handoffs are not steps on the target: they never reach the step log or the policy engine.
+    expect(detail.steps.some((s) => s.tool === "agent_handoff")).toBe(false);
+    // The OTP pause still reaches the user, and nothing secret is stored.
+    expect(updates.some((u) => u.type === "user_input" && u.request?.kind === "otp")).toBe(true);
+    expect(JSON.stringify(detail) + JSON.stringify(await repos.events.list(runId))).not.toContain(
+      "Correct-Horse-9",
+    );
+    const json = JSON.parse(readFileSync(join(dir, "reports", runId, "report.json"), "utf8"));
+    expect(json.reconciliation.ok).toBe(true);
+    expect(json.totals).toMatchObject({ PASS: 4, total: 4 });
+  }, 180_000);
+
+  it("runs the order flow with the same results as one agent, including the controlled defect", async () => {
+    const { state, detail, repos, runId } = await runJourney(
+      "Discover and test the order flow.",
+      "local",
+      undefined,
+      undefined,
+      "/",
+      undefined,
+      undefined,
+      "team",
+    );
+    expect(state).toBe("COMPLETED");
+    const statuses = detail.cases.map((c) => `${c.status} ${c.title}`);
+    expect(statuses).toContain("PASS List page shows records");
+    expect(statuses).toContain("PASS Create a record with an attachment");
+    expect(statuses).toContain("PASS Export downloads a file");
+    const failed = detail.cases.find((c) => c.status === "FAIL");
+    expect(failed?.title).toMatch(/Delivered/);
+    expect(failed?.failureClassification).toBe("PRODUCT_DEFECT");
+    const calls = await turnsByMember(repos, runId);
+    expect(new Set(calls.filter((c) => c.tool === "test_record_result").map((c) => c.agent))).toEqual(
+      new Set(["reviewer"]),
+    );
+    // The upload ran through the executor and the policy engine like any other step.
+    const upload = detail.steps.find((s) => s.tool === "file_upload");
+    expect(upload?.policyDecision).toBe("allow");
+    expect(calls.find((c) => c.tool === "file_upload")?.agent).toBe("executor");
+    const json = JSON.parse(readFileSync(join(dir, "reports", runId, "report.json"), "utf8"));
+    expect(json.reconciliation.ok).toBe(true);
+  }, 240_000);
+
+  it("resumes an interrupted team run with the member whose turn it was", async () => {
+    const { repos, credentials, project, env } = await setup("local");
+    const knowledge = new KnowledgeService(repos.knowledge, new Redactor());
+    let sessionRef: import("@sqa/browser-runtime").BrowserSession | undefined;
+    const base = {
+      repos,
+      credentials,
+      dataDir: dir,
+      projectId: project.id,
+      environmentId: env.id,
+      providerConfigId: "mock",
+      providerLabel: "Deterministic mock (mock-sqa-1)",
+      system: SYSTEM_PROMPT,
+      goal: "Test the complete login flow and give me a report.",
+      human: human(() => sessionRef!, []),
+      fixtures: (c: { sandboxDir: string; environmentKind: string; destinationHost: () => string }) =>
+        new FixtureManager(repos.fixtures, {
+          projectId: project.id,
+          libraryDir: join(dir, "fixtures"),
+          sandboxDir: c.sandboxDir,
+          environmentKind: c.environmentKind,
+          destinationHost: c.destinationHost,
+        }),
+      knowledge: (k: string) => knowledge.retriever(project.id, k),
+      downloads: { analyze: (p: string, f: string, m: string) => analyzeFile(p, f, m) },
+      log: silentLogger,
+      appVersion: "test",
+    };
+    // The model stops answering on the executor's second turn, as if the app was killed mid-case.
+    const mock = new MockProvider();
+    let executorTurns = 0;
+    let crashed!: () => void;
+    const crash = new Promise<void>((r) => {
+      crashed = r;
+    });
+    const dying: import("@sqa/shared").ModelProvider = {
+      id: "mock",
+      getCapabilities: () => mock.getCapabilities(),
+      testConnection: () => mock.testConnection(),
+      continueResponse: (r) => mock.continueResponse(r),
+      createResponse: (r) => {
+        if (r.context.agent?.role !== "executor" || ++executorTurns <= 1) return mock.createResponse(r);
+        crashed();
+        return new Promise(() => undefined);
+      },
+    };
+    const first = await createRun({
+      ...base,
+      agents: "team",
+      provider: dying,
+      host: await ChromiumTestHost.launch(),
+    });
+    sessionRef = first.session;
+    void first.runtime.run();
+    await crash;
+    await first.dispose();
+    const runId = first.run.id;
+
+    // Resumed without naming the setup: the run keeps its team, and the executor carries on.
+    const roles: string[] = [];
+    const watching: import("@sqa/shared").ModelProvider = {
+      ...mock,
+      id: "mock",
+      getCapabilities: () => mock.getCapabilities(),
+      testConnection: () => mock.testConnection(),
+      continueResponse: (r) => mock.continueResponse(r),
+      createResponse: (r) => {
+        roles.push(r.context.agent?.role ?? "none");
+        return mock.createResponse(r);
+      },
+    };
+    const second = await createRun({
+      ...base,
+      resumeRunId: runId,
+      provider: watching,
+      host: await ChromiumTestHost.launch(),
+    });
+    sessionRef = second.session;
+    expect(second.agents).toBe("team");
+    const state = await second.runtime.run();
+    await second.dispose();
+    expect(state).toBe("COMPLETED");
+    expect(roles[0]).toBe("executor");
+    expect(roles).toContain("reviewer");
+    const detail = (await repos.runs.detail(runId))!;
+    expect(detail.cases.every((c) => c.status === "PASS")).toBe(true);
+    expect(detail.suites.length).toBe(1);
+  }, 240_000);
+
+  it("rejects a tool the member does not own and names the member that does", async () => {
+    // A model that, as the planner, tries to record a result: rejected without running, then it hands off.
+    const mock = new MockProvider();
+    let tried = false;
+    const eager: import("@sqa/shared").ModelProvider = {
+      id: "mock",
+      getCapabilities: () => mock.getCapabilities(),
+      testConnection: () => mock.testConnection(),
+      continueResponse: (r) => mock.continueResponse(r),
+      createResponse: async (r) => {
+        if (!tried && r.context.agent?.role === "planner") {
+          tried = true;
+          return {
+            type: "tool_calls",
+            calls: [
+              {
+                id: "eager-1",
+                name: "test_finish",
+                arguments: { summary: "Finishing early" },
+              },
+            ],
+          };
+        }
+        return mock.createResponse(r);
+      },
+    };
+    const { state, repos, runId } = await runJourney(
+      "Test the complete login flow and give me a report.",
+      "local",
+      undefined,
+      undefined,
+      "/",
+      undefined,
+      eager,
+      "team",
+    );
+    expect(state).toBe("COMPLETED");
+    const messages = (await repos.events.byType(runId, "transcript")).flatMap(
+      (e) => (e.payload as { messages: import("@sqa/shared").AgentMessage[] }).messages,
+    );
+    const result = messages
+      .flatMap((m) => (m.role === "tool" ? m.results : []))
+      .find((r) => r.callId === "eager-1");
+    expect(result).toMatchObject({ ok: false });
+    expect(result?.error).toMatch(/not one of the planner's tools; it belongs to the reviewer/);
+    expect((await repos.events.byType(runId, "finish_requested")).length).toBe(1);
   }, 180_000);
 });
 
@@ -1239,7 +1564,7 @@ describe("limits wrap up instead of cutting the run off", () => {
     const first = await createRun({
       ...base,
       goal: "Test the complete login flow and give me a report.",
-      budgets: { maxSteps: 14, wrapUpTurns: 2 },
+      budgets: { maxSteps: 14, wrapUpTurns: 2, maxExtensions: 0 },
       provider: new MockProvider(),
       host: await ChromiumTestHost.launch(),
       onUpdate: (_id, u) => updates.push(u),
@@ -1273,6 +1598,49 @@ describe("limits wrap up instead of cutting the run off", () => {
     expect((reopened!.payload as { count: number }).count).toBe(missed);
     const json = JSON.parse(readFileSync(join(dir, "reports", runId, "report.json"), "utf8"));
     expect(json.reconciliation.ok).toBe(true);
+  }, 180_000);
+
+  it("a run that keeps making progress continues past its step limit and tests every planned case", async () => {
+    const { repos, credentials, project, env } = await setup("local");
+    const knowledge = new KnowledgeService(repos.knowledge, new Redactor());
+    let sessionRef: import("@sqa/browser-runtime").BrowserSession | undefined;
+    const r = await createRun({
+      repos,
+      credentials,
+      dataDir: dir,
+      projectId: project.id,
+      environmentId: env.id,
+      providerConfigId: "mock",
+      providerLabel: "Deterministic mock (mock-sqa-1)",
+      system: SYSTEM_PROMPT,
+      human: human(() => sessionRef!, []),
+      fixtures: (c: { sandboxDir: string; environmentKind: string; destinationHost: () => string }) =>
+        new FixtureManager(repos.fixtures, {
+          projectId: project.id,
+          libraryDir: join(dir, "fixtures"),
+          sandboxDir: c.sandboxDir,
+          environmentKind: c.environmentKind,
+          destinationHost: c.destinationHost,
+        }),
+      knowledge: (k: string) => knowledge.retriever(project.id, k),
+      downloads: { analyze: (p: string, f: string, m: string) => analyzeFile(p, f, m) },
+      log: silentLogger,
+      appVersion: "test",
+      goal: "Test the complete login flow and give me a report.",
+      budgets: { maxSteps: 14, wrapUpTurns: 2 },
+      provider: new MockProvider(),
+      host: await ChromiumTestHost.launch(),
+    });
+    sessionRef = r.session;
+    expect(await r.runtime.run()).toBe("COMPLETED");
+    await r.dispose();
+    const events = await repos.events.list(r.run.id);
+    expect(events.some((e) => e.type === "budget_extended")).toBe(true);
+    expect(events.some((e) => e.type === "budget_exceeded")).toBe(false);
+    // Every planned case ran: none was left NOT_TESTED because a limit was reached.
+    const cases = (await repos.runs.detail(r.run.id))!.cases;
+    expect(cases.length).toBeGreaterThan(1);
+    expect(cases.every((c) => c.status && c.status !== "NOT_TESTED")).toBe(true);
   }, 180_000);
 });
 

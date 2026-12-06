@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type ElectronApplication, _electron as electron, expect, type Page, test } from "@playwright/test";
@@ -59,6 +59,34 @@ test("journey 1: login flow with OTP takeover, honest statuses and reports", asy
   await ui.getByRole("button", { name: "Start run" }).click();
   await expect(ui.getByTestId("address-bar")).toBeVisible({ timeout: 60_000 });
   await signIn(ui);
+  // The agent's cursor is drawn over the page (an app-owned overlay, not part of the site) and moves to each action.
+  await expect
+    .poll(
+      () =>
+        app.evaluate(async ({ webContents }) => {
+          const overlay = webContents
+            .getAllWebContents()
+            .find((w) => w.getURL().startsWith("data:text/html"));
+          return overlay
+            ? ((await overlay.executeJavaScript('document.getElementById("c").style.transform')) as string)
+            : "";
+        }),
+      { timeout: 60_000 },
+    )
+    .toMatch(/translate\(\d/);
+  // SQA_E2E_SHOT=<path prefix> saves the page and the cursor overlay as PNGs, to check the cursor by eye.
+  if (process.env.SQA_E2E_SHOT) {
+    const shots = await app.evaluate(async ({ webContents }) => {
+      const out: [string, string][] = [];
+      for (const w of webContents.getAllWebContents()) {
+        const kind = w.getURL().startsWith("data:") ? "cursor" : w.getURL().startsWith("http") ? "page" : "";
+        if (kind) out.push([kind, (await w.capturePage()).toPNG().toString("base64")]);
+      }
+      return out;
+    });
+    for (const [kind, png] of shots)
+      writeFileSync(`${process.env.SQA_E2E_SHOT}-${kind}.png`, Buffer.from(png, "base64"));
+  }
 
   // The agent pauses for the verification code and hands the shared browser to the user.
   await expect(ui.getByTestId("user-input-prompt")).toContainText("verification code", { timeout: 60_000 });

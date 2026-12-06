@@ -137,9 +137,11 @@ test("model picker: lists the provider's models, accepts a typed name, and edits
   expect(saved.model).toBe("local-large");
   expect(saved.apiKeyRef).toBeTruthy();
   expect(JSON.stringify(list)).not.toContain(FAKE_KEY);
-  // Only the three supported providers are offered; the test-only mock is never one of them.
+  // Only the supported providers are offered; the test-only mock is never one of them.
   for (const label of ["Anthropic", "OpenAI", "OpenRouter"])
     await expect(dialog.getByText(label, { exact: true }).first()).toBeVisible();
+  // Providers are named by vendor only; how the app connects is not shown.
+  await expect(dialog.getByText(/langchain/i)).toHaveCount(0);
   await expect(dialog.getByText("Self-hosted OpenAI-compatible")).toHaveCount(0);
   expect(((await invoke("providers:presets")) as { type: string }[]).some((p) => p.type === "mock")).toBe(
     false,
@@ -202,6 +204,16 @@ test("projects: created with only a name; the site comes from the chat and the m
   await ui.keyboard.press("Shift+Tab");
   await expect(ui.getByTestId("mode-menu")).toHaveText("Accept changes");
   await chooseMode(ui, "Read-only");
+
+  // The agents menu picks one agent or the QA team for the next chat, and remembers it.
+  await expect(ui.getByTestId("agents-menu")).toHaveText("One agent");
+  await ui.getByTestId("agents-menu").click();
+  await ui.getByRole("menuitem", { name: /QA team/ }).click();
+  await expect(ui.getByTestId("agents-menu")).toHaveText("QA team");
+  expect(await ui.evaluate(() => localStorage.getItem("sqa.agents"))).toBe("team");
+  await ui.getByTestId("agents-menu").click();
+  await ui.getByRole("menuitem", { name: /One agent/ }).click();
+  await expect(ui.getByTestId("agents-menu")).toHaveText("One agent");
 });
 
 test("reports: a finished run downloads as PDF, Word and Markdown", async () => {

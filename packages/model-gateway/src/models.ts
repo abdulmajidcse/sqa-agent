@@ -48,11 +48,11 @@ const OPENROUTER: ModelOption[] = [
 
 const MAX_MODELS = 1000;
 
-const isOpenRouter = (baseUrl: string | null | undefined) => {
+const hostOf = (url: string) => {
   try {
-    return !!baseUrl && /(^|\.)openrouter\.ai$/.test(new URL(baseUrl).hostname);
+    return new URL(url).hostname;
   } catch {
-    return false;
+    return "";
   }
 };
 
@@ -62,18 +62,18 @@ export function suggestedModels(type: ProviderType, baseUrl?: string | null): Mo
     case "mock":
       return [{ id: "mock-sqa-1", label: "Deterministic mock" }];
     case "anthropic":
-    case "anthropic_compatible":
       return CLAUDE;
-    case "openai_responses":
-      return OPENAI;
-    case "openai_compatible":
-      return isOpenRouter(baseUrl) ? OPENROUTER : [];
+    case "openai":
+      // An OpenAI-compatible gateway at another address gets no guesses.
+      return !baseUrl || /(^|\.)openai\.com$/.test(hostOf(baseUrl)) ? OPENAI : [];
+    case "openrouter":
+      return OPENROUTER;
   }
 }
 
 /**
- * Lists the models a provider offers, for the model picker. Anthropic providers get the fixed Claude list; OpenAI-style
- * providers use `GET /models`. Failures fall back to the suggested list, so the user can still pick or type a name.
+ * Lists the models a provider offers, for the model picker. Anthropic providers get the fixed Claude list; OpenAI and
+ * OpenRouter use `GET /models`. Failures fall back to the suggested list, so the user can still pick or type a name.
  */
 export async function listModels(
   type: ProviderType,
@@ -84,10 +84,13 @@ export async function listModels(
   const suggested = suggestedModels(type, baseUrl);
   // Anthropic providers offer the fixed Claude list: gateways speaking the Anthropic API list every model they route
   // (GPT, MiniMax, …), and the Models API also returns retired models.
-  if (type === "mock" || type === "anthropic" || type === "anthropic_compatible")
-    return { models: suggested, source: "suggested" };
+  if (type === "mock" || type === "anthropic") return { models: suggested, source: "suggested" };
   try {
-    const models = await openAiModels(baseUrl, apiKey, timeoutMs);
+    const models = await openAiModels(
+      baseUrl ?? (type === "openrouter" ? "https://openrouter.ai/api/v1" : null),
+      apiKey,
+      timeoutMs,
+    );
     if (!models.length)
       return { models: suggested, source: "suggested", error: "the provider listed no models" };
     return { models, source: "provider" };

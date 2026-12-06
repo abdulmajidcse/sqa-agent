@@ -83,6 +83,8 @@ export const testRuns = sqliteTable(
     effectiveEnvironmentKind: text("effective_environment_kind").notNull(),
     /** Action mode the run used (see ActionMode); older runs have none and used the environment-based policy. */
     actionMode: text("action_mode"),
+    /** Agent setup: "single" (one agent) or "team" (planner, executor and reviewer); older runs have none. */
+    agents: text("agents"),
     state: text("state").notNull(),
     stepCount: integer("step_count").notNull().default(0),
     inputTokens: integer("input_tokens").notNull().default(0),

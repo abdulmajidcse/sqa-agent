@@ -292,6 +292,7 @@ export function App() {
         providerId: selection.providerId,
         model: selection.model,
         mode,
+        agents: useStore.getState().agents,
         text: goal,
         ...files,
       });
@@ -306,6 +307,7 @@ export function App() {
       providerId: selection.providerId,
       model: selection.model,
       mode,
+      agents: useStore.getState().agents,
       goal,
       ...files,
     });
