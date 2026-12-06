@@ -53,6 +53,13 @@ export interface NetworkEntry {
   blockedReason?: string;
   finished: boolean;
 }
+/** An agent action at a point of the viewport, for the cursor the app draws over the page. */
+export interface PointerAction {
+  kind: "click" | "hover" | "type" | "scroll";
+  x: number;
+  y: number;
+}
+
 export interface DialogEntry {
   at: string;
   type: string;
@@ -119,6 +126,7 @@ export class BrowserTab {
   closed = false;
   private readonly navListeners = new Set<(url: string) => void>();
   private readonly dialogListeners = new Set<(d: DialogEntry) => void>();
+  private readonly pointerListeners = new Set<(p: PointerAction) => void>();
 
   constructor(options: TabOptions) {
     this.id = options.id;
@@ -177,6 +185,18 @@ export class BrowserTab {
     this.dialogs.push(d);
     if (this.dialogs.length > 50) this.dialogs.splice(0, this.dialogs.length - 50);
     for (const l of this.dialogListeners) l(d);
+  }
+
+  /** Where the agent acts, in viewport CSS pixels: shown to the user as the agent's cursor. Never sent to the page. */
+  onPointer(listener: (p: PointerAction) => void) {
+    this.pointerListeners.add(listener);
+    return () => this.pointerListeners.delete(listener);
+  }
+
+  private point(kind: PointerAction["kind"], box: Box) {
+    const p = { kind, x: box.x + box.width / 2, y: box.y + box.height / 2 };
+    for (const l of this.pointerListeners) l(p);
+    return p;
   }
 
   onNavigate(listener: (url: string) => void) {
@@ -672,8 +692,7 @@ export class BrowserTab {
 
   async click(elementId: string, opts: { clickCount?: number; button?: "left" | "right" } = {}) {
     const box = await this.actionable(elementId, { visible: true, enabled: true, hitTest: true });
-    const x = box.x + box.width / 2;
-    const y = box.y + box.height / 2;
+    const { x, y } = this.point("click", box);
     const button = opts.button ?? "left";
     await this.mouse("mouseMoved", x, y);
     for (let i = 1; i <= (opts.clickCount ?? 1); i++) {
@@ -686,8 +705,7 @@ export class BrowserTab {
 
   async hover(elementId: string) {
     const box = await this.actionable(elementId, { visible: true, hitTest: true });
-    const x = box.x + box.width / 2;
-    const y = box.y + box.height / 2;
+    const { x, y } = this.point("hover", box);
     await this.mouse("mouseMoved", x, y);
     await sleep(150);
     return { x, y };
@@ -706,7 +724,7 @@ export class BrowserTab {
         `element ${elementId} is a ${d.inputType} input and cannot be filled`,
         "invalid_argument",
       );
-    await this.actionable(elementId, { visible: true, enabled: true, editable: true });
+    this.point("type", await this.actionable(elementId, { visible: true, enabled: true, editable: true }));
     await this.agent("focus", elementId);
     await this.agent("clearValue", elementId);
     if (text.length > 0) await this.cdp.send("Input.insertText", { text });
@@ -717,7 +735,7 @@ export class BrowserTab {
   }
 
   async select(elementId: string, values: string[]) {
-    await this.actionable(elementId, { visible: true, enabled: true });
+    this.point("click", await this.actionable(elementId, { visible: true, enabled: true }));
     const r = await this.agent<{ ok: boolean; reason?: string; selected?: string[]; options?: string[] }>(
       "selectOption",
       elementId,
@@ -753,7 +771,7 @@ export class BrowserTab {
       throw new ActionError((error as Error).message, "invalid_argument");
     }
     if (elementId) {
-      await this.actionable(elementId, { visible: true, enabled: true });
+      this.point("type", await this.actionable(elementId, { visible: true, enabled: true }));
       await this.agent("focus", elementId);
     }
     const { def, modifiers } = parsed;
@@ -776,6 +794,7 @@ export class BrowserTab {
     const y = metrics.cssLayoutViewport.clientHeight / 2;
     const deltaY =
       direction === "down" ? amount : direction === "up" ? -amount : direction === "bottom" ? 1e6 : -1e6;
+    this.point("scroll", { x, y, width: 0, height: 0 });
     await this.mouse("mouseWheel", x, y, { deltaX: 0, deltaY });
     await sleep(200);
   }

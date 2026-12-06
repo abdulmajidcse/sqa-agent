@@ -12,7 +12,8 @@ and there shell commands and file edits exist only as the mode-gated `system_*` 
 
 Status: see `docs/ROADMAP.md` for implemented / partial / mocked / blocked work — keep it current. Every journey runs
 end to end with the deterministic mock provider; the two live journeys have also passed through an Anthropic-compatible
-gateway (OmniRoute), but not yet against the first-party API. Keep the repo runnable (`pnpm verify` green) after every change.
+gateway (OmniRoute) with the earlier native adapters, but not yet through the LangChain providers that replaced them,
+nor against the first-party API. Keep the repo runnable (`pnpm verify` green) after every change.
 
 ## Commands
 
@@ -42,7 +43,7 @@ Integration tests need a Chromium (Playwright's headless shell cache or `CHROMIU
 `packages/agent-core/test/journeys.int.test.ts` are the fastest way to check agent/policy/report changes end to end.
 Environment variables: `SQA_DATA_DIR` (separate data directory; e2e uses a temp dir), `SQA_ENABLE_MOCK` (creates and lists the deterministic mock provider; e2e sets it, users never see the mock), `SQA_E2E_NO_SHELL` (don't open
 files with the OS), `SQA_E2E_KNOWLEDGE_FILE` (stands in for the file dialog), `SQA_E2E_ATTACH_FILES` (stands in for the composer's file dialog), `SQA_E2E_EXPORT_DIR` (stands in for the report save dialog), `SQA_E2E_FILE_ROOT` (stands in for the home folder `@` file search walks), `SQA_E2E_WORKSPACE_DIR` (stands in for the workspace folder dialog), `SQA_WORKSPACE_DIR` (default workspace instead of the home folder), `SQA_SEARCH_URL` (results page with `{q}` that `web_search` uses instead of DuckDuckGo; tests point it at the demo's `/search`), `SQA_LIVE_ANTHROPIC_KEY` /
-`SQA_LIVE_MODEL` / `SQA_LIVE_ANTHROPIC_BASE_URL` (live journeys; the base URL selects an Anthropic-compatible gateway). Exported regression tests read `SQA_BASE_URL`, `SQA_CHROMIUM_PATH` and one
+`SQA_LIVE_MODEL` / `SQA_LIVE_ANTHROPIC_BASE_URL` (live journeys, including a QA-team one; the base URL selects an Anthropic-compatible gateway). Exported regression tests read `SQA_BASE_URL`, `SQA_CHROMIUM_PATH` and one
 `SQA_SECRET_<REF>` per credential.
 
 Packaging: the build flips Electron fuses (no run-as-node, no `--inspect`, asar-only), so Playwright can't drive the
@@ -87,8 +88,9 @@ app:
 
 - `shared` — cross-package types/schemas, including the normalized model protocol (`AgentRequest`/`AgentResponse`).
 - `agent-core` — explicit agent state machine and main loop, budgets, loop/duplicate detection, cancellation, recovery.
-- `model-gateway` — `ModelProvider` adapters (Anthropic, OpenAI Responses, OpenAI-/Anthropic-compatible, deterministic
-  mock). Adapters translate to/from the normalized protocol; the mock uses the same protocol, never a separate app path.
+- `model-gateway` — `ModelProvider` adapters: one LangChain provider (`langchain.ts`: `ChatAnthropic` for
+  `anthropic`, `ChatOpenAI` on Responses for `openai`, on Chat Completions for `openrouter`) and the deterministic
+  mock. There are no native SDK adapters. Adapters translate to/from the normalized protocol; the mock uses the same protocol, never a separate app path.
 - `tool-registry` — registered tools with Zod input/output schemas, risk class, allowed environments, approval rule.
 - `policy-engine` — environment classification (unknown ⇒ production) and allow / require-approval / deny decisions.
   A network-level guard that blocks unapproved mutating requests in production is planned as the core safety backstop.
@@ -104,16 +106,19 @@ popups become tabs; navigation outside allowed hosts is blocked). `app-service.t
 active run; `ipc-handlers.ts` maps the channels in `src/shared/ipc.ts`. Channel names live in `src/shared/channels.ts`
 so the sandboxed preload bundle stays dependency-free — add a channel in both places (a type check enforces it). The
 renderer positions the native view by reporting the browser pane's rect (`browser:bounds`) and hides it under modals.
+Agent cursor: `BrowserTab` reports each click / hover / type / scroll point (`PointerAction`, a session `pointer`
+event), and `ElectronBrowserHost.showPointer` draws it in a transparent, sandboxed overlay view of the app's own
+(`CURSOR_PAGE`, a data: URL) laid over the active page. The target page never sees it, and it hides while the user is in control.
 
 The mock provider (`model-gateway/src/mock.ts`) replays the transcript into state each turn and must stay generic: it
 reasons only from observations and the goal, never from demo-app specifics. Steps that should run once must check
 their own result ids, because later observations can satisfy their preconditions again. History keeps only the last
 few full observations (`OBSERVATION_RESULT_LIMIT`), trimmed in batches (`OBSERVATION_TRIM_AT`) because each trim edits
-history; trimmed ones have only url/title. Keep provider history append-only: each user/tool message freezes its run
-state in `context` when first sent, and Anthropic assistant turns replay their original blocks (`replay`). Live journeys:
+history; trimmed ones have only url/title. Keep provider history append-only (it is what makes the prompt cache hit):
+each user/tool message freezes its run state in `context` when first sent, and `toLangChainMessages` renders that
+frozen state, so each request starts with the previous one byte for byte. Live journeys:
 `SQA_LIVE_ANTHROPIC_KEY=… [SQA_LIVE_MODEL=…] [SQA_LIVE_ANTHROPIC_BASE_URL=…] pnpm test:integration` (costs money; skipped
-without the key). They print the run's event trail; add `--silent=false` to see it for passing tests. Gateway streams are
-parsed by `accumulateInOrder` (`model-gateway/src/anthropic.ts`) because some gateways reuse one block index.
+without the key). They print the run's event trail; add `--silent=false` to see it for passing tests.
 
 API and database tools (`agent-core/src/tools/api.ts`) are `enabledByDefault: false`; the Settings UI for enabling
 them was removed at the user's request, so they stay off unless `tools:set` / `dataSources:*` are called. `api_request` risk depends on the method (`apiRisk`), so the policy engine gates writes;
@@ -143,8 +148,34 @@ anything else becomes a Google search; only http(s) loads). Its views are untrus
 preload, permissions denied) in the project's partition, so a sign-in there carries over to runs; the agent never
 drives them.
 
-Long runs: budgets (`DEFAULT_BUDGETS` in `guards.ts`) are generous, and hitting one starts a wrap-up (`wrapUpTurns`
-turns to record results and finish) instead of a hard stop; history over `compactAtChars` is compacted
+Every real provider goes through LangChain (the user asked for one approach). The UI never says "LangChain": provider
+names are just Anthropic / OpenAI / OpenRouter. Migration `0005_langchain_providers` maps the old `langchain_*` types
+to the plain ones and strips "(LangChain)" from saved names. `LangChainProvider` binds the run's JSON schemas
+as tools and never executes them. For Anthropic it puts cache breakpoints on the system prompt and the newest block,
+and sends tool results as raw `tool_result` blocks, because ChatAnthropic drops a `ToolMessage`'s error status. It
+deletes the LangSmith tracing variables (`TRACING_ENV`) from the process, so transcripts never go to LangSmith.
+Base URLs are always passed explicitly, so `LANGSMITH_GATEWAY` can't reroute requests through LangSmith.
+
+QA team (`agent-core/src/team.ts`): the composer's Agents menu (`AgentsMenu.tsx`, localStorage `sqa.agents`) sends
+`agents: "single" | "team"` on `runs:start` / `runs:continue`; it is stored in `test_runs.agents` so resumes and
+follow-ups keep it, and applies only to site testing (a general chat always uses one agent). A team run has three
+members taking turns on one browser and plan: planner (explores, creates suites/cases), executor (runs cases, records
+assertions), reviewer (records results, finishes). Every member is offered the same tools plus `agent_handoff` (a stable
+cached prefix); the run state names the member and its tools (`context.agent`), and the runtime rejects a call to a tool
+the member doesn't own (`ROLE_TOOLS`), naming the owner. `agent_handoff` is handled by the runtime, never the registry,
+so it has no step or policy decision. After each turn a LangGraph `StateGraph` (`createTeamRouter`) picks the next
+member: the handoff target, else the member keeps the turn, except an empty plan goes to the planner and an executor
+with no open cases yields to the reviewer; a budget wrap-up goes to the reviewer. Turns are logged as `agent_turn`
+events and assistant messages carry `agent`, from which a resume recovers the member (`roleFromHistory`). LangChain
+only talks to the model and LangGraph only routes; neither executes tools. The mock acts as one member at a time
+(`asMember`): it keeps the leading calls the member owns, or hands off to the owner of the first one it can't make.
+
+Long runs: budgets (`DEFAULT_BUDGETS` in `guards.ts`) are generous. Input tokens count as billed (`billedInput`: a cache
+read costs a tenth). When a limit (steps, turns, tokens, time) is hit, a run that recorded new results since its last
+allowance gets a fresh one (`extendAllowance`, up to `maxExtensions`, a `budget_extended` event and forced
+compaction), so a progressing run completes the full plan. Otherwise it starts a wrap-up (`wrapUpTurns` turns to record
+results and finish) instead of a hard stop. To keep tokens low, an action's observation lists up to 100 elements
+(`ACTION_ELEMENTS`), and the system prompt asks for batched calls and no re-inspect after an action. History over `compactAtChars` is compacted
 (`compaction.ts`, checkpointed with `reset`); tool calls time out after `toolTimeoutMs`. The summary always carries a
 coverage note, and a follow-up reopens cases that never ran (`TestPlan.reopenNeverRan`).
 
@@ -154,7 +185,7 @@ Reports: HTML/JSON/JUnit are written at run end; PDF (HTML printed by a hidden s
 a title for what was tested (`report_title` from `test_finish` / `control_complete`, else suites + site; never the
 user's request), totals, problems, then each test's expected / what happened / status. They carry no model, tokens,
 steps, ids, hashes, screenshots, local paths or the agent's chat summary (`readable()` strips those from agent text);
-the JSON report keeps the full record. Keep the section lists of `render.ts`, `markdown.ts` and `docx.ts` in step. Settings offers only Anthropic, OpenAI and OpenRouter (`PROVIDER_PRESETS`); each saved provider has a required default model. The composer's model menu (`ModelMenu.tsx`) picks provider + model for the next run (`runs:start` `model` overrides the saved one for that run only). Model lists come from `model-gateway/src/models.ts`; Anthropic-type providers always offer the fixed Claude Code list (Opus 5.5, Fable 5.2, Sonnet 5.5, Haiku 5.5) without asking the gateway, which lists every model it routes; when a provider can't list, `suggestedModels` gives real ids per provider.
+the JSON report keeps the full record. Keep the section lists of `render.ts`, `markdown.ts` and `docx.ts` in step. Settings offers only Anthropic, OpenAI and OpenRouter (`PROVIDER_PRESETS`; the IPC's inline `PROVIDER_TYPES` is checked against the gateway's in `ipc-handlers.ts`); each saved provider has a required default model. The composer's model menu (`ModelMenu.tsx`) picks provider + model for the next run (`runs:start` `model` overrides the saved one for that run only). Model lists come from `model-gateway/src/models.ts`; Anthropic-type providers always offer the fixed Claude Code list (Opus 5.5, Fable 5.2, Sonnet 5.5, Haiku 5.5) without asking the gateway, which lists every model it routes; when a provider can't list, `suggestedModels` gives real ids per provider.
 
 Composer attachments (`Attachments.tsx`): the paperclip (`attachments:pick`, stubbed by `SQA_E2E_ATTACH_FILES`, paths
 joined with the OS path delimiter) and paste/drop (`attachments:add`, base64) hand files to main, which reads them and

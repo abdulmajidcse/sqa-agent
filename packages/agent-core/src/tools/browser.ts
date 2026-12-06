@@ -23,6 +23,8 @@ const ActionOut = z.object({
   observation: BrowserObservation.optional(),
 });
 
+const ACTION_ELEMENTS = 100;
+
 /** Observes the active page, redacts it, captures nothing else. */
 export async function observe(ctx: ToolContext, maxElements = 150) {
   const raw = await ctx.browser.observe({ maxElements });
@@ -33,8 +35,9 @@ export async function observe(ctx: ToolContext, maxElements = 150) {
   return observation;
 }
 
+/** The page after an action. Smaller than an inspection: browser_inspect returns more when the model needs it. */
 async function afterAction(ctx: ToolContext, targetName?: string) {
-  const observation = await observe(ctx);
+  const observation = await observe(ctx, ACTION_ELEMENTS);
   return { ok: true as const, url: observation.url, title: observation.title, targetName, observation };
 }
 

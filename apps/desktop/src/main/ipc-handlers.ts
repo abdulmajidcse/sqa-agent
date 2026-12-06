@@ -1,12 +1,19 @@
 import { readFileSync } from "node:fs";
 import { basename, delimiter, isAbsolute, join, normalize, relative } from "node:path";
 import { validateReadOnlySql } from "@sqa/agent-core";
+import type { PROVIDER_TYPES as GATEWAY_TYPES } from "@sqa/model-gateway";
 import type { ActionMode, EnvironmentKind } from "@sqa/shared";
 import { dialog, type IpcMainInvokeEvent, ipcMain, shell, type WebContents } from "electron";
 import { MAX_ATTACHMENTS } from "../shared/channels";
-import { type InvokeChannel, invokeSchemas } from "../shared/ipc";
+import { type InvokeChannel, invokeSchemas, type PROVIDER_TYPES } from "../shared/ipc";
 import { addressToUrl } from "./address";
+
 import type { AppService } from "./app-service";
+
+/** The IPC schemas list the gateway's provider types; this fails to compile if the two lists drift apart. */
+type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+const _providerTypesInStep: Same<(typeof PROVIDER_TYPES)[number], (typeof GATEWAY_TYPES)[number]> = true;
+void _providerTypesInStep;
 
 type Handler = (input: never, e: IpcMainInvokeEvent) => unknown;
 

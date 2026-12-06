@@ -1,5 +1,6 @@
 import { Badge, Group, Text, Tooltip } from "@mantine/core";
 import {
+  IconArrowsExchange,
   IconArrowsVertical,
   IconBan,
   IconBug,
@@ -93,6 +94,7 @@ const TOOL_META: Record<
   system_edit_file: { icon: IconPencil, verb: "Edited", group: "system" },
   system_list_files: { icon: IconFolder, verb: "Listed", group: "system" },
   system_search_files: { icon: IconSearch, verb: "Searched files for", group: "system" },
+  agent_handoff: { icon: IconArrowsExchange, verb: "Handed off", group: "plan" },
 };
 
 export const GROUP_COLOR: Record<string, string> = {

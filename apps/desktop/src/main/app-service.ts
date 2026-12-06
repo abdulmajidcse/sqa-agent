@@ -4,12 +4,15 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, relative, sep } from "node:path";
 import {
   type AgentRuntime,
+  type AgentSetup,
   type ApprovalDecision,
   createRun,
   type HumanInterface,
   loadRecoveryState,
   type RunUpdate,
   reportInput,
+  roleLabel,
+  type TeamRole,
 } from "@sqa/agent-core";
 import type { BrowserSession } from "@sqa/browser-runtime";
 import { VisualBaselines } from "@sqa/evidence-service";
@@ -568,7 +571,7 @@ export class AppService {
       .map((p) => ({
         id: p.id,
         displayName: p.displayName,
-        model: p.type === "mock" ? "mock" : transcriptionModel(p),
+        model: p.type === "mock" ? "mock" : transcriptionModel(p as Pick<ProviderConfig, "baseUrl" | "type">),
       }));
   }
 
@@ -823,6 +826,8 @@ export class AppService {
     mode?: ActionMode;
     /** Model picked in the composer for this run; the provider's saved model otherwise. */
     model?: string;
+    /** One agent or the QA team, picked in the composer; a continued run keeps its own otherwise. */
+    agents?: AgentSetup;
     goal: string;
     /** Tokens from `attachFiles`. */
     attachments?: string[];
@@ -895,6 +900,7 @@ export class AppService {
       projectId: input.projectId,
       environmentId: env.id,
       ...(input.mode ? { actionMode: input.mode } : {}),
+      ...(input.agents ? { agents: input.agents } : {}),
       providerConfigId: cfg.id,
       providerLabel: `${cfg.displayName} (${cfg.model})`,
       provider,
@@ -926,7 +932,10 @@ export class AppService {
           if (e.type === "tabs") this.push(id, { type: "event", event: "tabs", payload: { tabs: e.tabs } });
           else if (e.type === "navigated")
             this.push(id, { type: "event", event: "navigated", payload: { url: e.url } });
-          else if (e.type === "dialog")
+          else if (e.type === "pointer") {
+            // The agent's cursor, on the tab the user sees.
+            if (session.tabList().find((t) => t.active)?.id === e.tabId) void host.showPointer(e.pointer);
+          } else if (e.type === "dialog")
             this.notify(id, input.goal, {
               kind: "dialog",
               type: e.dialog.type,
@@ -981,6 +990,7 @@ export class AppService {
     providerId: string;
     model?: string;
     mode?: ActionMode;
+    agents?: AgentSetup;
     text: string;
     attachments?: string[];
     mentions?: string[];
@@ -996,6 +1006,7 @@ export class AppService {
       providerId: input.providerId,
       ...(input.model ? { model: input.model } : {}),
       ...(input.mode ? { mode: input.mode } : {}),
+      ...(input.agents ? { agents: input.agents } : {}),
       goal: run.goal,
       resumeRunId: run.id,
       followUp: input.text,
@@ -1134,6 +1145,8 @@ export class AppService {
       | {
           kind: "message";
           role: "user" | "assistant" | "system";
+          /** The QA team member that wrote an assistant message. */
+          agent?: string;
           text: string;
           at: number;
           attachments?: string[];
@@ -1173,8 +1186,22 @@ export class AppService {
       else if (e.type === "run_continued" || e.type === "user_message")
         items.push({ kind: "message", role: "user", text: p.text ?? "", at: time, ...files });
       else if (e.type === "assistant_message")
-        items.push({ kind: "message", role: "assistant", text: p.text ?? "", at: time });
-      else if (e.type === "budget_exceeded")
+        items.push({
+          kind: "message",
+          role: "assistant",
+          text: p.text ?? "",
+          at: time,
+          ...((p as { agent?: string }).agent ? { agent: (p as { agent: string }).agent } : {}),
+        });
+      else if (e.type === "agent_turn") {
+        const t = e.payload as { from: TeamRole; to: TeamRole; note?: string };
+        items.push({
+          kind: "message",
+          role: "system",
+          text: `${roleLabel(t.from)} → ${roleLabel(t.to)}${t.note ? `: ${t.note}` : ""}`,
+          at: time,
+        });
+      } else if (e.type === "budget_exceeded")
         items.push({
           kind: "message",
           role: "system",

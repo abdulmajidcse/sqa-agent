@@ -1993,7 +1993,50 @@ function chatTurn(n: number, text: string, request: AgentRequest, s: Replay): Ag
   return { type: "assistant_message", text: parts.join("\n\n"), usage: { inputTokens: 0, outputTokens: 0 } };
 }
 
+/**
+ * In a QA team run the mock is one member at a time: it keeps the calls of its next step that the run state lists as
+ * its own, and hands the turn to the member that owns the first call it may not make. Like the rest of the mock it
+ * reads only the request (the run state's team), never which application is under test.
+ */
+function asMember(response: AgentResponse, request: AgentRequest): AgentResponse {
+  const agent = request.context.agent;
+  if (!agent || response.type !== "tool_calls") return response;
+  const mine = new Set(agent.tools);
+  const own: ToolCall[] = [];
+  for (const c of response.calls) {
+    if (!mine.has(c.name)) break;
+    own.push(c);
+  }
+  if (own.length) return { ...response, calls: own };
+  const first = response.calls[0]!;
+  const owner = agent.team.find((m) => m.tools.includes(first.name));
+  if (!owner) return response;
+  const turn = request.messages.filter((m) => m.role === "assistant").length;
+  return {
+    type: "tool_calls",
+    calls: [
+      call(
+        `mk-handoff-${turn}`,
+        "agent_handoff",
+        {
+          to: owner.role,
+          note: `Next: ${first.name}${first.reason ? ` (${first.reason})` : ""}.`,
+          ...(typeof (first.arguments as { caseId?: unknown })?.caseId === "string"
+            ? { caseId: (first.arguments as { caseId: string }).caseId }
+            : {}),
+        },
+        `Hand off to the ${owner.label.toLowerCase()}`,
+      ),
+    ],
+    usage: { inputTokens: 0, outputTokens: 0 },
+  };
+}
+
 function decide(request: AgentRequest): AgentResponse {
+  return asMember(decideNext(request), request);
+}
+
+function decideNext(request: AgentRequest): AgentResponse {
   const s = replay(request);
   const fu = followUps(request);
   const latest = fu.at(-1);

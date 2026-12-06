@@ -80,6 +80,9 @@ export class ElectronBrowserHost implements BrowserHost {
   private userInput = false;
   private counter = 0;
   private downloadListener: ((e: Electron.Event, item: DownloadItem, wc: WebContents) => void) | undefined;
+  /** The agent's cursor: a transparent view of the app's own, above the page. The page never sees it. */
+  private cursor: WebContentsView | undefined;
+  private cursorReady: Promise<unknown> | undefined;
 
   constructor(private readonly o: ElectronHostOptions) {
     this.session = electronSession.fromPartition(o.partition);
@@ -222,8 +225,33 @@ export class ElectronBrowserHost implements BrowserHost {
 
   async setUserInputEnabled(enabled: boolean) {
     this.userInput = enabled;
+    this.layout();
     const active = this.activeId ? this.pages.get(this.activeId) : undefined;
     if (enabled) active?.view.webContents.focus();
+  }
+
+  /**
+   * Shows where the agent acts on the visible page (viewport CSS pixels): the cursor glides there, and a click or
+   * keystroke ripples. Hidden while the user controls the browser, so it never takes their clicks.
+   */
+  async showPointer(p: { kind: "click" | "hover" | "type" | "scroll"; x: number; y: number }) {
+    if (this.userInput || !this.visible || this.bounds.width <= 0) return;
+    if (!this.cursor) {
+      this.cursor = new WebContentsView({
+        webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, spellcheck: false },
+      });
+      this.cursor.setBackgroundColor("#00000000");
+      this.cursorReady = this.cursor.webContents.loadURL(
+        `data:text/html;charset=utf-8,${encodeURIComponent(CURSOR_PAGE)}`,
+      );
+    }
+    this.layout();
+    await this.cursorReady;
+    if (this.cursor.webContents.isDestroyed()) return;
+    // Only numbers and a fixed kind reach the cursor page.
+    await this.cursor.webContents
+      .executeJavaScript(`move(${Number(p.x) || 0}, ${Number(p.y) || 0}, ${JSON.stringify(p.kind)})`)
+      .catch(() => undefined);
   }
 
   /** Positions the active view inside the browser pane reported by the renderer. */
@@ -234,10 +262,19 @@ export class ElectronBrowserHost implements BrowserHost {
   }
 
   private layout() {
+    let shown = false;
     for (const [id, p] of this.pages) {
       const show = this.visible && id === this.activeId && this.bounds.width > 0;
       p.view.setVisible(show);
       if (show) p.view.setBounds(this.bounds);
+      shown ||= show;
+    }
+    if (this.cursor) {
+      const show = shown && !this.userInput;
+      // Adding an existing child moves it to the top, above pages opened since.
+      if (show) this.o.window.contentView.addChildView(this.cursor);
+      this.cursor.setVisible(show);
+      if (show) this.cursor.setBounds(this.bounds);
     }
   }
 
@@ -249,5 +286,23 @@ export class ElectronBrowserHost implements BrowserHost {
   async dispose() {
     if (this.downloadListener) this.session.off("will-download", this.downloadListener);
     for (const id of [...this.pages.keys()]) await this.closePage(id);
+    if (this.cursor) {
+      this.o.window.contentView.removeChildView(this.cursor);
+      if (!this.cursor.webContents.isDestroyed()) this.cursor.webContents.close();
+      this.cursor = undefined;
+    }
   }
 }
+
+/** The cursor overlay: an arrow that glides to each action, with a ripple for clicks and a caret badge for typing. */
+const CURSOR_PAGE = `<!doctype html><html><head><meta charset="utf-8"><style>
+html,body{margin:0;height:100%;background:transparent;overflow:hidden;pointer-events:none}
+#c{position:absolute;left:0;top:0;width:26px;height:26px;transform:translate(-40px,-40px);transition:transform .35s cubic-bezier(.2,.8,.2,1);filter:drop-shadow(0 1px 2px rgba(0,0,0,.45))}
+#b{position:absolute;left:18px;top:18px;padding:1px 6px;border-radius:8px;background:#4f46e5;color:#fff;font:600 10px system-ui;white-space:nowrap;opacity:0;transition:opacity .2s}
+.r{position:absolute;width:12px;height:12px;margin:-6px 0 0 -6px;border-radius:50%;border:2px solid #4f46e5;background:rgba(79,70,229,.25);animation:r .6s ease-out forwards}
+@keyframes r{to{transform:scale(3.4);opacity:0}}
+</style></head><body><div id="c"><svg width="26" height="26" viewBox="0 0 24 24"><path d="M4 2.5l15 8.6-6.6 1.7 3.9 6.9-2.6 1.5-3.9-6.9-4.8 4.6z" fill="#fff" stroke="#111827" stroke-width="1.4" stroke-linejoin="round"/></svg><div id="b"></div></div><script>
+const c=document.getElementById("c"),b=document.getElementById("b");const L={click:"",hover:"",type:"Typing",scroll:"Scrolling"};let t;
+function move(x,y,k){c.style.transform="translate("+(x-4)+"px,"+(y-3)+"px)";b.textContent=L[k]||"";b.style.opacity=L[k]?1:0;clearTimeout(t);t=setTimeout(()=>{b.style.opacity=0},1600);
+if(k==="click"||k==="type")setTimeout(()=>{const r=document.createElement("div");r.className="r";r.style.left=x+"px";r.style.top=y+"px";document.body.appendChild(r);setTimeout(()=>r.remove(),700)},350)}
+</script></body></html>`;

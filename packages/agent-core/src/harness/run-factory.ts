@@ -19,6 +19,7 @@ import type { DownloadAnalyzer, FixtureResolver, KnowledgeRetriever } from "../c
 import type { Budgets } from "../guards";
 import { loadRecoveryState } from "../recovery";
 import { AgentRuntime, defaultScope, type HumanInterface, type RunUpdate } from "../runtime";
+import { AgentSetup } from "../team";
 import { createDefaultRegistry } from "../tools";
 
 export interface StartRunInput {
@@ -61,6 +62,8 @@ export interface StartRunInput {
   followUp?: { text: string; attachments?: Attachment[] };
   /** Action mode picked in the composer for this message; otherwise the run's (or the environment's) mode. */
   actionMode?: ActionMode;
+  /** One agent or the QA team, picked in the composer; a resumed run keeps its own unless one is picked. */
+  agents?: AgentSetup;
   /** Folder for commands and files on the user's computer; omitted, the system tools are not offered. */
   workspace?: string;
   /** Called once the browser session exists, before the run starts (e.g. to attach the UI). */
@@ -79,6 +82,7 @@ export async function createRun(input: StartRunInput) {
   const actionMode =
     input.actionMode ??
     ActionMode.catch("auto").parse((restore ? restore.detail.actionMode : env.actionMode) ?? "auto");
+  const agents = input.agents ?? AgentSetup.catch("single").parse(restore?.detail.agents ?? "single");
   const scope =
     input.scope ?? (project.defaultScope as ScopeProfile | null) ?? defaultScope(cls.effective, actionMode);
   if (restore && (restore.detail.projectId !== project.id || restore.detail.environmentId !== env.id))
@@ -94,6 +98,7 @@ export async function createRun(input: StartRunInput) {
         scope,
         effectiveEnvironmentKind: cls.effective,
         actionMode,
+        agents,
       });
   if (input.followUp && !restore) throw new Error("a follow-up needs the run it continues");
   // An explicit mode lifts the read-only audit scope "auto" gives production, as it does for a new run.
@@ -105,6 +110,7 @@ export async function createRun(input: StartRunInput) {
       failureReason: null,
       state: input.followUp ? "UNDERSTANDING_GOAL" : "RECOVERING",
       actionMode,
+      agents,
       scope: runScope,
     });
   const runDir = join(input.dataDir, "runs", run.id);
@@ -167,6 +173,7 @@ export async function createRun(input: StartRunInput) {
     attachments: input.attachments,
     scope: runScope,
     actionMode,
+    agents,
     environment: {
       name: env.name,
       kind: env.kind as never,
@@ -219,6 +226,7 @@ export async function createRun(input: StartRunInput) {
     classification: cls,
     scope,
     actionMode,
+    agents,
     async dispose() {
       await session.dispose().catch(() => undefined);
     },

@@ -40,8 +40,21 @@ import {
 import type { AnyTool, ToolRegistry } from "@sqa/tool-registry";
 import { compactHistory } from "./compaction";
 import type { DownloadAnalyzer, FixtureResolver, KnowledgeRetriever, ToolContext } from "./context";
-import { actionKey, type Budgets, DEFAULT_BUDGETS, LoopDetector } from "./guards";
+import { actionKey, type Budgets, billedInput, DEFAULT_BUDGETS, LoopDetector } from "./guards";
 import { StateMachine, stateForTool } from "./state-machine";
+import {
+  type AgentSetup,
+  createTeamRouter,
+  HANDOFF,
+  HANDOFF_TOOL,
+  HandoffInput,
+  ownerOf,
+  owns,
+  roleFromHistory,
+  roleLabel,
+  type TeamRole,
+  teamContext,
+} from "./team";
 import { apiRisk } from "./tools/api";
 
 const MAX_MEMORIES = 40;
@@ -84,7 +97,13 @@ export interface HumanInterface {
 export type RunUpdate =
   | { type: "state"; state: AgentState }
   | { type: "controller"; controller: Controller }
-  | { type: "message"; role: "assistant" | "system"; text: string }
+  | {
+      type: "message";
+      role: "assistant" | "system";
+      text: string;
+      /** The QA team member that wrote it, in a team run. */
+      agent?: string;
+    }
   | {
       type: "tool";
       stepId: string;
@@ -114,6 +133,8 @@ export interface RunOptions {
   scope: ScopeProfile;
   /** What the user allows the agent to do; "auto" decides from the environment. */
   actionMode?: ActionMode;
+  /** One agent, or the QA team (planner, executor, reviewer) taking turns on the same run. */
+  agents?: AgentSetup;
   environment: ToolContext["environment"];
   provider: ModelProvider;
   providerLabel: string;
@@ -184,12 +205,12 @@ export function codeInMessage(text: string): string | undefined {
   return digits?.length === 1 ? digits[0] : undefined;
 }
 
-const OBSERVATION_RESULT_LIMIT = 6;
+const OBSERVATION_RESULT_LIMIT = 3;
 /**
  * Older observations are trimmed in batches, not one per turn: every trim edits history, which restarts the prompt
  * cache from that point (and on some models invalidates earlier reasoning), so it should happen rarely.
  */
-const OBSERVATION_TRIM_AT = 12;
+const OBSERVATION_TRIM_AT = 7;
 /**
  * History freezes a run state onto every message. A full copy each turn makes history grow by the whole state per turn,
  * so after a full copy the next few messages carry only the lines that changed.
@@ -214,13 +235,20 @@ export class AgentRuntime {
   private consecutiveFailures = 0;
   private modelTurns = 0;
   private inputTokens = 0;
+  /** Input tokens of this allowance, weighted by price (`billedInput`); the token limit applies to these. */
+  private billedTokens = 0;
+  /** Times the run continued past a limit by itself, and the results recorded when the allowance started. */
+  private extensions = 0;
+  private resultsAtAllowance = 0;
+  private turnsAtAllowance = 0;
+  private timeAtAllowance = Date.now();
+  private outputAtAllowance = 0;
   /** Messages already written to the event log as `transcript` checkpoints. */
   private checkpointed = 0;
   /** The last run state rendered into history, and how many change-only states followed it. */
   private frozenState: { lines: Set<string>; deltas: number } | undefined;
   private outputTokens = 0;
   private readonly abort = new AbortController();
-  private readonly startedAt = Date.now();
   private fixtureSummaries: AgentContext["fixtures"] = [];
   private memories: NonNullable<AgentContext["memories"]> = [];
   private mutationWindow = false;
@@ -255,6 +283,10 @@ export class AgentRuntime {
   private pushback: { turn: number; reason: string } | undefined;
   /** Items the goal's brief lists (a task list in the goal or its files); each should get a case. */
   private checklist: ChecklistItem[] = [];
+  /** In a team run: the member whose turn it is, and the LangGraph router that picks the next one. */
+  private team: { role: TeamRole; router: ReturnType<typeof createTeamRouter> } | undefined;
+  /** Tool names offered this run, for the team's run state. */
+  private offeredNames: string[] = [];
 
   constructor(private readonly o: RunOptions) {
     this.budgets = { ...DEFAULT_BUDGETS, ...o.budgets };
@@ -281,6 +313,8 @@ export class AgentRuntime {
     this.priorTokens = o.followUp?.usage ?? { inputTokens: 0, outputTokens: 0 };
     this.checkpointed = o.restore ? this.messages.length : 0;
     this.provider = o.provider;
+    if (o.agents === "team" && o.environment.baseUrl !== "about:blank")
+      this.team = { role: roleFromHistory(this.messages), router: createTeamRouter() };
     this.machine.on((_from, to) => {
       void this.persistState(to);
       o.onUpdate?.({ type: "state", state: to });
@@ -363,8 +397,9 @@ export class AgentRuntime {
   /** An assistant message for the chat: shown live and kept in the event log, so the chat can be reopened later. */
   private say(text: string) {
     const redacted = this.o.redactor.text(text);
-    this.update({ type: "message", role: "assistant", text: redacted });
-    void this.event("assistant_message", { text: redacted });
+    const agent = this.team ? roleLabel(this.team.role) : undefined;
+    this.update({ type: "message", role: "assistant", text: redacted, ...(agent ? { agent } : {}) });
+    void this.event("assistant_message", { text: redacted, ...(agent ? { agent } : {}) });
   }
 
   private update(u: RunUpdate) {
@@ -551,6 +586,7 @@ export class AgentRuntime {
             },
           }
         : {}),
+      ...(this.team ? { agent: teamContext(this.team.role, this.offeredNames) } : {}),
       stepCount: this.stepSeq,
       remainingSteps: Math.max(0, this.budgets.maxSteps - (this.stepSeq - this.stepBase)),
     };
@@ -729,18 +765,23 @@ export class AgentRuntime {
       .available(this.o.environment.effectiveKind, this.o.toolSettings)
       .filter((t) => t.category !== "system" || !!this.o.workspace);
     const offeredNames = new Set(offered.map((t) => t.name));
-    const toolDefs = this.o.registry.definitionsForModel(offered);
+    this.offeredNames = [...offeredNames];
+    // A team run offers every member the same list (a stable, cacheable prefix) plus the handoff tool.
+    const toolDefs = [...this.o.registry.definitionsForModel(offered), ...(this.team ? [HANDOFF_TOOL] : [])];
 
     while (!this.machine.terminal) {
       if (this.abort.signal.aborted) throw new Error("cancelled");
       // Chat messages that arrived while the last turn ran.
       if (this.inbox.length) this.messages.push(...this.inbox.splice(0));
-      const budget = this.wrapUp ? undefined : this.budgetExceeded();
+      let budget = this.wrapUp ? undefined : this.budgetExceeded();
+      if (budget && (await this.extendAllowance(budget))) budget = undefined;
       if (budget) {
         // A limit does not cut the run off mid-case: the agent records what it has and finishes with a summary.
         await this.event("budget_exceeded", { reason: budget });
         this.update({ type: "message", role: "system", text: `Wrapping up: ${budget}.` });
         this.wrapUp = { reason: budget, turnsLeft: this.budgets.wrapUpTurns };
+        // Only the reviewer records results and finishes.
+        if (this.team) await this.switchRole("reviewer", `wrapping up: ${budget}`);
         this.messages.push({
           role: "user",
           content: `Limit reached: ${budget}. Do not start new cases. Record the results you have for cases in progress, then call test_finish and control_complete with a summary that says which cases were covered and which were not reached.`,
@@ -760,6 +801,7 @@ export class AgentRuntime {
       if (response.usage) {
         this.inputTokens += response.usage.inputTokens;
         this.outputTokens += response.usage.outputTokens;
+        this.billedTokens += billedInput(response.usage);
       }
       this.update({
         type: "usage",
@@ -773,9 +815,11 @@ export class AgentRuntime {
         usage: response.usage,
       });
 
+      const agent = this.team ? { agent: this.team.role } : {};
+      let handoff: HandoffInput | undefined;
       switch (response.type) {
         case "assistant_message":
-          this.messages.push({ role: "assistant", text: response.text, replay: response.replay });
+          this.messages.push({ role: "assistant", text: response.text, replay: response.replay, ...agent });
           // A plain answer with no testing under way ends the turn, as in a chat; the user replies with a follow-up.
           // Not while the brief still lists untested items: that answer is a progress note, and testing goes on.
           if (![...this.plan.cases.values()].some((c) => !c.status) && !this.briefLeft())
@@ -802,7 +846,12 @@ export class AgentRuntime {
             );
           break;
         case "completion":
-          this.messages.push({ role: "assistant", text: response.summary, replay: response.replay });
+          this.messages.push({
+            role: "assistant",
+            text: response.summary,
+            replay: response.replay,
+            ...agent,
+          });
           return this.closeAndReport(
             "not run before the agent completed",
             "COMPLETED",
@@ -841,6 +890,7 @@ export class AgentRuntime {
             text: response.text,
             toolCalls: response.calls,
             replay: response.replay,
+            ...agent,
           });
           const results: ToolResult[] = [];
           for (const call of response.calls) {
@@ -848,17 +898,30 @@ export class AgentRuntime {
               results.push({ callId: call.id, name: call.name, ok: false, error: "run cancelled" });
               continue;
             }
+            if (this.team) {
+              const r = await this.teamCall(call);
+              if (r) {
+                results.push(r.result);
+                if (r.handoff) {
+                  handoff = r.handoff;
+                  break;
+                }
+                continue;
+              }
+            }
             results.push(await this.executeCall(call, offeredNames));
             if (this.ctx.completeRequested) break;
           }
-          // Every call must get a result, even ones skipped after control_complete.
+          // Every call must get a result, even ones skipped after control_complete or a handoff.
           for (const call of response.calls)
             if (!results.find((r) => r.callId === call.id))
               results.push({
                 callId: call.id,
                 name: call.name,
                 ok: false,
-                error: "not executed: run completing",
+                error: handoff
+                  ? "not executed: you handed off the turn; the next member decides"
+                  : "not executed: run completing",
               });
           this.messages.push({ role: "tool", results: this.trimResults(results) });
           if (this.ctx.completeRequested) {
@@ -872,17 +935,87 @@ export class AgentRuntime {
           break;
         }
       }
+      if (this.team && !this.wrapUp) {
+        const open = this.plan.unresolved().length;
+        const next = await this.team.router.next(this.team.role, {
+          ...(handoff ? { handoff } : {}),
+          plan: { cases: this.plan.cases.size, open },
+        });
+        await this.switchRole(next, handoff?.note);
+      }
     }
+  }
+
+  /**
+   * A team member's call that the team handles itself: a handoff, or a tool the member does not own (rejected with
+   * the owner's name). Undefined for an owned registry tool, which takes the normal path.
+   */
+  private async teamCall(
+    call: ToolCall,
+  ): Promise<{ result: ToolResult; handoff?: HandoffInput } | undefined> {
+    const role = this.team!.role;
+    if (call.name === HANDOFF) {
+      const parsed = HandoffInput.safeParse(call.arguments ?? {});
+      if (!parsed.success) {
+        this.consecutiveFailures++;
+        return {
+          result: {
+            callId: call.id,
+            name: call.name,
+            ok: false,
+            error: `invalid arguments for ${HANDOFF}: ${parsed.error.issues.map((i) => i.message).join("; ")}`,
+          },
+        };
+      }
+      const handoff = { ...parsed.data, note: this.o.redactor.text(parsed.data.note) };
+      this.consecutiveFailures = 0;
+      return {
+        result: { callId: call.id, name: call.name, ok: true, output: { handedTo: handoff.to } },
+        handoff,
+      };
+    }
+    if (owns(role, call.name) || !this.offeredNames.includes(call.name)) return undefined;
+    const owner = ownerOf(call.name);
+    this.consecutiveFailures++;
+    await this.event("tool_rejected", {
+      callId: call.id,
+      name: call.name,
+      error: `not the ${role}'s tool`,
+      agent: role,
+    });
+    return {
+      result: {
+        callId: call.id,
+        name: call.name,
+        ok: false,
+        error: `${call.name} is not one of the ${roleLabel(role).toLowerCase()}'s tools${
+          owner ? `; it belongs to the ${owner}. Call ${HANDOFF} to hand the turn to the ${owner}` : ""
+        }.`,
+      },
+    };
+  }
+
+  /** Gives the turn to another team member, and tells the chat. */
+  private async switchRole(next: TeamRole, note?: string) {
+    const from = this.team!.role;
+    if (next === from) return;
+    this.team!.role = next;
+    await this.event("agent_turn", { from, to: next, ...(note ? { note } : {}) });
+    this.update({
+      type: "message",
+      role: "system",
+      text: `${roleLabel(from)} → ${roleLabel(next)}${note ? `: ${note}` : ""}`,
+    });
   }
 
   /**
    * Compacts a long history into the goal, a note with the plan and what happened, and the newest turns. Rare by
    * design (it restarts the prompt cache); it keeps long QA runs within the model's context and the input budget.
    */
-  private async compact() {
+  private async compact(force = false) {
     const max = this.budgets.compactAtChars;
     const next = compactHistory(this.messages, {
-      maxChars: max,
+      maxChars: force ? 0 : max,
       keepChars: Math.floor(max / 4),
       runState: renderContext(this.agentContext()),
     });
@@ -957,13 +1090,48 @@ export class AgentRuntime {
     ].join("\n");
   }
 
+  /** Results recorded so far. */
+  private resultCount() {
+    return [...this.plan.cases.values()].filter((c) => c.status).length;
+  }
+
+  /**
+   * A full QA pass finishes in one go: when a step, turn, token or time limit is reached and the allowance produced at
+   * least one new result, the run continues with a fresh allowance and compacted history instead of wrapping up. A run
+   * that stopped producing results or failed repeatedly wraps up as before, and so does one that used `maxExtensions`.
+   */
+  private async extendAllowance(reason: string): Promise<boolean> {
+    const extendable = /^(step limit|model turn limit|input token|output token|run time)/.test(reason);
+    const results = this.resultCount();
+    if (!extendable || results <= this.resultsAtAllowance || this.extensions >= this.budgets.maxExtensions)
+      return false;
+    this.extensions++;
+    this.resultsAtAllowance = results;
+    this.stepBase = this.stepSeq;
+    this.turnsAtAllowance = this.modelTurns;
+    this.outputAtAllowance = this.outputTokens;
+    this.billedTokens = 0;
+    this.timeAtAllowance = Date.now();
+    await this.event("budget_extended", { reason, extension: this.extensions, results });
+    this.update({
+      type: "message",
+      role: "system",
+      text: `${reason[0]!.toUpperCase()}${reason.slice(1)}; testing is making progress, so it continues (${this.extensions}/${this.budgets.maxExtensions}).`,
+    });
+    // A fresh allowance starts from a small history: only the goal, a summary and the newest turns are resent.
+    await this.compact(true);
+    return true;
+  }
+
   private budgetExceeded(): string | undefined {
     const b = this.budgets;
     if (this.stepSeq - this.stepBase >= b.maxSteps) return `step limit of ${b.maxSteps} reached`;
-    if (this.modelTurns >= b.maxModelTurns) return `model turn limit of ${b.maxModelTurns} reached`;
-    if (this.inputTokens >= b.maxInputTokens) return "input token budget exhausted";
-    if (this.outputTokens >= b.maxOutputTokens) return "output token budget exhausted";
-    if (Date.now() - this.startedAt > b.maxRunMs) return "run time limit reached";
+    if (this.modelTurns - this.turnsAtAllowance >= b.maxModelTurns)
+      return `model turn limit of ${b.maxModelTurns} reached`;
+    if (this.billedTokens >= b.maxInputTokens) return "input token budget exhausted";
+    if (this.outputTokens - this.outputAtAllowance >= b.maxOutputTokens)
+      return "output token budget exhausted";
+    if (Date.now() - this.timeAtAllowance > b.maxRunMs) return "run time limit reached";
     if (this.consecutiveFailures >= b.maxConsecutiveFailures)
       return `${this.consecutiveFailures} consecutive failures`;
     return undefined;
