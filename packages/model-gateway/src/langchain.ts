@@ -24,14 +24,22 @@ import { fromToolCalls } from "./normalize";
 import { attachmentText, runState } from "./prompt";
 
 export const OPENROUTER_URL = "https://openrouter.ai/api/v1";
+export const OMNIROUTE_URL = "http://localhost:20128/v1";
 const ANTHROPIC_URL = "https://api.anthropic.com";
 
 /** A LangChain chat model for a saved provider, sized for one request's output budget. */
+const DEFAULT_URLS = {
+  openai: "https://api.openai.com/v1",
+  openrouter: OPENROUTER_URL,
+  omniroute: OMNIROUTE_URL,
+} as const;
+
 export type ChatModelFactory = (maxOutputTokens: number) => BaseChatModel;
 
 /**
  * The LangChain integration for a saved provider: `ChatAnthropic` for Anthropic (or an Anthropic-compatible gateway),
- * `ChatOpenAI` on the Responses API for OpenAI, and `ChatOpenAI` on Chat Completions for OpenRouter. The SDK clients
+ * `ChatOpenAI` on the Responses API for OpenAI, and `ChatOpenAI` on Chat Completions for OpenRouter and
+ * OmniRoute. The SDK clients
  * do their own retries and timeouts, configured from the provider.
  */
 export function langChainModel(config: ProviderConfig, apiKey: string | undefined): ChatModelFactory {
@@ -51,6 +59,8 @@ export function langChainModel(config: ProviderConfig, apiKey: string | undefine
         });
     case "openai":
     case "openrouter":
+    case "omniroute": {
+      const baseURL = config.baseUrl ?? DEFAULT_URLS[config.type];
       return (maxTokens) =>
         new ChatOpenAI({
           ...common,
@@ -59,11 +69,11 @@ export function langChainModel(config: ProviderConfig, apiKey: string | undefine
           useResponsesApi: config.type === "openai",
           timeout: config.timeoutMs,
           configuration: {
-            baseURL:
-              config.baseUrl ?? (config.type === "openrouter" ? OPENROUTER_URL : "https://api.openai.com/v1"),
+            baseURL,
             defaultHeaders: config.customHeaders,
           },
         });
+    }
     default:
       throw new ProviderError(`${config.type} is not a LangChain provider`, "bad_request", false);
   }

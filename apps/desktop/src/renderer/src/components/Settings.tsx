@@ -421,6 +421,7 @@ const PROVIDER_NAMES: Record<string, string> = {
   anthropic: "Anthropic",
   openai: "OpenAI",
   openrouter: "OpenRouter",
+  omniroute: "OmniRoute",
   mock: "Mock",
 };
 

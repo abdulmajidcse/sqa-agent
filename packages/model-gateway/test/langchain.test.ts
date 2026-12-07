@@ -177,6 +177,10 @@ describe("LangChain provider", () => {
         clientConfig?: { baseURL?: string };
       };
       expect(router.clientConfig?.baseURL).toBe("https://openrouter.ai/api/v1");
+      const omni = langChainModel(cfg("omniroute"), "k")(10) as unknown as {
+        clientConfig?: { baseURL?: string };
+      };
+      expect(omni.clientConfig?.baseURL).toBe("http://localhost:20128/v1");
     } finally {
       delete process.env.LANGSMITH_GATEWAY;
     }

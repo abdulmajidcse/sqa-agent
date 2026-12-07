@@ -6,7 +6,7 @@ import { type InvokeChannel, MAX_ATTACHMENTS, MAX_GOAL_LENGTH } from "./channels
 export const AgentSetup = z.enum(["single", "team"]);
 
 /** Provider types (model-gateway's PROVIDER_TYPES; a type check in ipc-handlers keeps them in step). */
-export const PROVIDER_TYPES = ["mock", "anthropic", "openai", "openrouter"] as const;
+export const PROVIDER_TYPES = ["mock", "anthropic", "openai", "openrouter", "omniroute"] as const;
 
 /** Base64 of the largest file a paste or drop may carry (30 MB, the document limit). */
 const MAX_ATTACHMENT_BASE64 = Math.ceil((30 * 1024 * 1024) / 3) * 4;

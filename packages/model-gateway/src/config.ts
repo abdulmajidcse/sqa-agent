@@ -1,7 +1,7 @@
 import type { ModelCapabilities } from "@sqa/shared";
 import { z } from "zod";
 
-export const PROVIDER_TYPES = ["mock", "anthropic", "openai", "openrouter"] as const;
+export const PROVIDER_TYPES = ["mock", "anthropic", "openai", "openrouter", "omniroute"] as const;
 export const ProviderType = z.enum(PROVIDER_TYPES);
 export type ProviderType = z.infer<typeof ProviderType>;
 
@@ -52,6 +52,13 @@ export const PROVIDER_PRESETS: {
     model: "anthropic/claude-opus-5.5",
     note: "Many models through one key",
   },
+  {
+    label: "OmniRoute",
+    type: "omniroute",
+    baseUrl: "http://localhost:20128/v1",
+    model: "anthropic/claude-opus-5.5",
+    note: "Your OmniRoute gateway (OpenAI-compatible)",
+  },
 ];
 
 export const DEFAULT_CAPABILITIES: Record<ProviderType, ModelCapabilities> = {
@@ -89,6 +96,17 @@ export const DEFAULT_CAPABILITIES: Record<ProviderType, ModelCapabilities> = {
     maxContextTokens: 400_000,
   },
   openrouter: {
+    toolCalling: true,
+    structuredOutput: false,
+    vision: false,
+    imageInput: false,
+    fileInput: false,
+    streaming: false,
+    parallelToolCalls: true,
+    promptCaching: false,
+    maxContextTokens: 128_000,
+  },
+  omniroute: {
     toolCalling: true,
     structuredOutput: false,
     vision: false,
