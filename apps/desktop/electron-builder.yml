@@ -45,4 +45,7 @@ nsis:
   perMachine: false
 linux:
   target: [AppImage, deb]
+  maintainer: Abdul Majid
+  # The package name (@sqa/desktop) isn't a valid file name.
+  executableName: sqa-agent
   category: Development

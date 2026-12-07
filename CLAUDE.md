@@ -46,6 +46,9 @@ files with the OS), `SQA_E2E_KNOWLEDGE_FILE` (stands in for the file dialog), `S
 `SQA_LIVE_MODEL` / `SQA_LIVE_ANTHROPIC_BASE_URL` (live journeys, including a QA-team one; the base URL selects an Anthropic-compatible gateway). Exported regression tests read `SQA_BASE_URL`, `SQA_CHROMIUM_PATH` and one
 `SQA_SECRET_<REF>` per credential.
 
+Releases: bump `apps/desktop/package.json` version, then push tag `v<version>`; `.github/workflows/release.yml` builds
+macOS/Windows/Linux installers and attaches them to a GitHub Release (notes: `.github/release-notes.md`). No auto-update.
+
 Packaging: the build flips Electron fuses (no run-as-node, no `--inspect`, asar-only), so Playwright can't drive the
 packaged app — test it with `package:smoke`. Flipping fuses breaks Electron's signature, so macOS builds are ad-hoc
 signed (`identity: "-"`); without a signature Apple Silicon kills the app at launch.
