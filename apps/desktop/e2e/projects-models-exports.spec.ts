@@ -138,7 +138,7 @@ test("model picker: lists the provider's models, accepts a typed name, and edits
   expect(saved.apiKeyRef).toBeTruthy();
   expect(JSON.stringify(list)).not.toContain(FAKE_KEY);
   // Only the supported providers are offered; the test-only mock is never one of them.
-  for (const label of ["Anthropic", "OpenAI", "OpenRouter"])
+  for (const label of ["Anthropic", "OpenAI", "OpenRouter", "OmniRoute"])
     await expect(dialog.getByText(label, { exact: true }).first()).toBeVisible();
   // Providers are named by vendor only; how the app connects is not shown.
   await expect(dialog.getByText(/langchain/i)).toHaveCount(0);

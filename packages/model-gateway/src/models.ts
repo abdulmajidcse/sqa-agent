@@ -68,12 +68,15 @@ export function suggestedModels(type: ProviderType, baseUrl?: string | null): Mo
       return !baseUrl || /(^|\.)openai\.com$/.test(hostOf(baseUrl)) ? OPENAI : [];
     case "openrouter":
       return OPENROUTER;
+    case "omniroute":
+      // The gateway routes whatever the user configured; its /models lists them.
+      return [];
   }
 }
 
 /**
- * Lists the models a provider offers, for the model picker. Anthropic providers get the fixed Claude list; OpenAI and
- * OpenRouter use `GET /models`. Failures fall back to the suggested list, so the user can still pick or type a name.
+ * Lists the models a provider offers, for the model picker. Anthropic providers get the fixed Claude list; OpenAI,
+ * OpenRouter and OmniRoute use `GET /models`. Failures fall back to the suggested list, so the user can still pick or type a name.
  */
 export async function listModels(
   type: ProviderType,
@@ -87,7 +90,12 @@ export async function listModels(
   if (type === "mock" || type === "anthropic") return { models: suggested, source: "suggested" };
   try {
     const models = await openAiModels(
-      baseUrl ?? (type === "openrouter" ? "https://openrouter.ai/api/v1" : null),
+      baseUrl ??
+        (type === "openrouter"
+          ? "https://openrouter.ai/api/v1"
+          : type === "omniroute"
+            ? "http://localhost:20128/v1"
+            : null),
       apiKey,
       timeoutMs,
     );

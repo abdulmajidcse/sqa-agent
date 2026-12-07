@@ -224,8 +224,8 @@ describe("model listing for the picker", () => {
     expect(suggestedModels("openai", "http://127.0.0.1:8000/v1")).toEqual([]);
   });
 
-  it("offers Anthropic, OpenAI and OpenRouter by name only, never the mock", () => {
-    expect(PROVIDER_PRESETS.map((p) => p.label)).toEqual(["Anthropic", "OpenAI", "OpenRouter"]);
+  it("offers Anthropic, OpenAI, OpenRouter and OmniRoute by name only, never the mock", () => {
+    expect(PROVIDER_PRESETS.map((p) => p.label)).toEqual(["Anthropic", "OpenAI", "OpenRouter", "OmniRoute"]);
     expect(JSON.stringify(PROVIDER_PRESETS)).not.toMatch(/langchain/i);
     expect(PROVIDER_PRESETS.every((p) => p.model)).toBe(true);
   });

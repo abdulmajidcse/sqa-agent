@@ -89,7 +89,7 @@ app:
 - `shared` — cross-package types/schemas, including the normalized model protocol (`AgentRequest`/`AgentResponse`).
 - `agent-core` — explicit agent state machine and main loop, budgets, loop/duplicate detection, cancellation, recovery.
 - `model-gateway` — `ModelProvider` adapters: one LangChain provider (`langchain.ts`: `ChatAnthropic` for
-  `anthropic`, `ChatOpenAI` on Responses for `openai`, on Chat Completions for `openrouter`) and the deterministic
+  `anthropic`, `ChatOpenAI` on Responses for `openai`, on Chat Completions for `openrouter` and `omniroute`) and the deterministic
   mock. There are no native SDK adapters. Adapters translate to/from the normalized protocol; the mock uses the same protocol, never a separate app path.
 - `tool-registry` — registered tools with Zod input/output schemas, risk class, allowed environments, approval rule.
 - `policy-engine` — environment classification (unknown ⇒ production) and allow / require-approval / deny decisions.
@@ -149,7 +149,7 @@ preload, permissions denied) in the project's partition, so a sign-in there carr
 drives them.
 
 Every real provider goes through LangChain (the user asked for one approach). The UI never says "LangChain": provider
-names are just Anthropic / OpenAI / OpenRouter. Migration `0005_langchain_providers` maps the old `langchain_*` types
+names are just Anthropic / OpenAI / OpenRouter / OmniRoute. Migration `0005_langchain_providers` maps the old `langchain_*` types
 to the plain ones and strips "(LangChain)" from saved names. `LangChainProvider` binds the run's JSON schemas
 as tools and never executes them. For Anthropic it puts cache breakpoints on the system prompt and the newest block,
 and sends tool results as raw `tool_result` blocks, because ChatAnthropic drops a `ToolMessage`'s error status. It
@@ -185,7 +185,7 @@ Reports: HTML/JSON/JUnit are written at run end; PDF (HTML printed by a hidden s
 a title for what was tested (`report_title` from `test_finish` / `control_complete`, else suites + site; never the
 user's request), totals, problems, then each test's expected / what happened / status. They carry no model, tokens,
 steps, ids, hashes, screenshots, local paths or the agent's chat summary (`readable()` strips those from agent text);
-the JSON report keeps the full record. Keep the section lists of `render.ts`, `markdown.ts` and `docx.ts` in step. Settings offers only Anthropic, OpenAI and OpenRouter (`PROVIDER_PRESETS`; the IPC's inline `PROVIDER_TYPES` is checked against the gateway's in `ipc-handlers.ts`); each saved provider has a required default model. The composer's model menu (`ModelMenu.tsx`) picks provider + model for the next run (`runs:start` `model` overrides the saved one for that run only). Model lists come from `model-gateway/src/models.ts`; Anthropic-type providers always offer the fixed Claude Code list (Opus 5.5, Fable 5.2, Sonnet 5.5, Haiku 5.5) without asking the gateway, which lists every model it routes; when a provider can't list, `suggestedModels` gives real ids per provider.
+the JSON report keeps the full record. Keep the section lists of `render.ts`, `markdown.ts` and `docx.ts` in step. Settings offers only Anthropic, OpenAI, OpenRouter and OmniRoute (`PROVIDER_PRESETS`; OmniRoute is the OpenAI-compatible gateway, default `http://localhost:20128/v1`, models from its `/models`; the IPC's inline `PROVIDER_TYPES` is checked against the gateway's in `ipc-handlers.ts`); each saved provider has a required default model. The composer's model menu (`ModelMenu.tsx`) picks provider + model for the next run (`runs:start` `model` overrides the saved one for that run only). Model lists come from `model-gateway/src/models.ts`; Anthropic-type providers always offer the fixed Claude Code list (Opus 5.5, Fable 5.2, Sonnet 5.5, Haiku 5.5) without asking the gateway, which lists every model it routes; when a provider can't list, `suggestedModels` gives real ids per provider.
 
 Composer attachments (`Attachments.tsx`): the paperclip (`attachments:pick`, stubbed by `SQA_E2E_ATTACH_FILES`, paths
 joined with the OS path delimiter) and paste/drop (`attachments:add`, base64) hand files to main, which reads them and
