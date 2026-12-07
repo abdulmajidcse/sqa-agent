@@ -1,15 +1,37 @@
 ## Install
 
-| System                | File                                               |
-| --------------------- | -------------------------------------------------- |
-| macOS (Apple Silicon) | `SQA Agent-<version>-arm64.dmg`                    |
-| Windows               | `SQA Agent Setup <version>.exe`                    |
-| Linux                 | `.AppImage` (any distro) or `.deb` (Debian/Ubuntu) |
+| System | File |
+| --- | --- |
+| macOS (Apple Silicon) | `SQA.Agent-<version>-arm64.dmg` (or the `.zip`) |
+| Windows (64-bit) | `SQA.Agent.Setup.<version>.exe` |
+| Linux (64-bit) | `SQA.Agent-<version>.AppImage` (any distro) or `sqa-agent_<version>_amd64.deb` (Debian/Ubuntu) |
 
-These builds are not signed with a paid certificate, so the first launch shows a warning:
+These builds are not signed with a paid certificate, so the first launch shows a warning.
 
-- **macOS:** "SQA Agent can't be opened". Right-click the app → **Open**, or System Settings → Privacy & Security → **Open Anyway**.
-- **Windows:** "Windows protected your PC". Click **More info** → **Run anyway**.
-- **Linux:** make the AppImage executable (`chmod +x`) and run it.
+### macOS: "SQA Agent" Not Opened
 
-The app doesn't update itself: download the newest release and install it over the old one. Your projects, chats and saved providers are kept.
+macOS says Apple could not verify the app. Click **Done** (not Move to Trash), then either:
+
+- open **System Settings → Privacy & Security**, scroll to the message about SQA Agent, click **Open Anyway** and
+  confirm with your password; or
+- after dragging the app to Applications, run this in Terminal:
+
+  ```sh
+  xattr -dr com.apple.quarantine "/Applications/SQA Agent.app"
+  ```
+
+You only need to do this once.
+
+### Windows
+
+"Windows protected your PC": click **More info** → **Run anyway**.
+
+### Linux
+
+Make the AppImage executable (`chmod +x SQA.Agent-*.AppImage`) and run it, or install the `.deb` with
+`sudo apt install ./sqa-agent_*_amd64.deb`.
+
+## Updating
+
+The app doesn't update itself: download the newest release and install it over the old one. Your projects, chats and
+saved providers are kept.
