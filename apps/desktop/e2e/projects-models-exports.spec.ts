@@ -205,12 +205,12 @@ test("projects: created with only a name; the site comes from the chat and the m
   await expect(ui.getByTestId("mode-menu")).toHaveText("Accept changes");
   await chooseMode(ui, "Read-only");
 
-  // The agents menu picks one agent or the QA team for the next chat, and remembers it.
+  // The agents menu picks one agent or the QA team for this chat only (not remembered app-wide).
   await expect(ui.getByTestId("agents-menu")).toHaveText("One agent");
   await ui.getByTestId("agents-menu").click();
   await ui.getByRole("menuitem", { name: /QA team/ }).click();
   await expect(ui.getByTestId("agents-menu")).toHaveText("QA team");
-  expect(await ui.evaluate(() => localStorage.getItem("sqa.agents"))).toBe("team");
+  expect(await ui.evaluate(() => localStorage.getItem("sqa.agents"))).toBeNull();
   await ui.getByTestId("agents-menu").click();
   await ui.getByRole("menuitem", { name: /One agent/ }).click();
   await expect(ui.getByTestId("agents-menu")).toHaveText("One agent");
@@ -380,9 +380,19 @@ test("models: a pick in a chat applies to that chat only; new chats start from t
   // A new chat starts from the default model, not the other chat's pick.
   await ui.getByTestId("new-chat").click();
   await expect(ui.getByTestId("model-menu")).toHaveText(defaultModel);
-  // Going back to the first chat shows its own model again.
+  // The agents pick is per chat too: QA team in the new chat leaves the first chat on one agent.
+  await ui.getByTestId("agents-menu").click();
+  await ui.getByRole("menuitem", { name: /QA team/ }).click();
+  await expect(ui.getByTestId("agents-menu")).toHaveText("QA team");
+  // Going back to the first chat shows its own model and agents again.
   await ui.getByTestId("chat-item").filter({ hasText: /^Hi/ }).first().click();
   await expect(ui.getByTestId("model-menu")).toContainText("chat-only-model");
+  await expect(ui.getByTestId("agents-menu")).toHaveText("One agent");
+  // Back to a new chat: the unsent pick for it is kept until it starts.
+  await ui.getByTestId("new-chat").click();
+  await expect(ui.getByTestId("agents-menu")).toHaveText("QA team");
+  await ui.getByTestId("agents-menu").click();
+  await ui.getByRole("menuitem", { name: /One agent/ }).click();
   // Picking a model doesn't change the chat's record until it runs with it.
   expect(await label(first)).toContain("mock-sqa-1");
 });

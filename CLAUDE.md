@@ -159,7 +159,7 @@ and sends tool results as raw `tool_result` blocks, because ChatAnthropic drops 
 deletes the LangSmith tracing variables (`TRACING_ENV`) from the process, so transcripts never go to LangSmith.
 Base URLs are always passed explicitly, so `LANGSMITH_GATEWAY` can't reroute requests through LangSmith.
 
-QA team (`agent-core/src/team.ts`): the composer's Agents menu (`AgentsMenu.tsx`, localStorage `sqa.agents`) sends
+QA team (`agent-core/src/team.ts`): the composer's Agents menu (`AgentsMenu.tsx`; per chat like the model pick: `LiveRun.agents`, restored from `runs:chat` `agents`; new chats start with one agent, not remembered app-wide) sends
 `agents: "single" | "team"` on `runs:start` / `runs:continue`; it is stored in `test_runs.agents` so resumes and
 follow-ups keep it, and applies only to site testing (a general chat always uses one agent). A team run has three
 members taking turns on one browser and plan: planner (explores, creates suites/cases), executor (runs cases, records
