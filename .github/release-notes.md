@@ -1,3 +1,8 @@
+## What's new in 0.2.1
+
+- **One agent / QA team is chosen per chat**, like the model: a pick in a chat changes only that chat, and new chats
+  start with one agent.
+
 ## What's new in 0.2.0
 
 - **Delete chats** from the sidebar (hover a chat, click the trash icon).
