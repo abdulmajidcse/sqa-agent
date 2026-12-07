@@ -10,15 +10,15 @@ These builds are not signed with a paid certificate, so the first launch shows a
 
 ### macOS: "SQA Agent" Not Opened
 
-macOS says Apple could not verify the app. Click **Done** (not Move to Trash), then either:
+macOS says Apple could not verify the app. Click **Done** (not Move to Trash), drag the app to Applications, then
+run this in Terminal:
 
-- open **System Settings → Privacy & Security**, scroll to the message about SQA Agent, click **Open Anyway** and
-  confirm with your password; or
-- after dragging the app to Applications, run this in Terminal:
+```sh
+xattr -dr com.apple.quarantine "/Applications/SQA Agent.app"
+```
 
-  ```sh
-  xattr -dr com.apple.quarantine "/Applications/SQA Agent.app"
-  ```
+Alternatively, **System Settings → Privacy & Security** may show an **Open Anyway** button for SQA Agent; macOS doesn't
+always offer it for unsigned apps, so use the command above if it's missing.
 
 You only need to do this once.
 
