@@ -1256,6 +1256,8 @@ export class AppService {
         providerId: detail.providerConfigId,
         model: /\(([^()]+)\)$/.exec(detail.providerLabel)?.[1] ?? "",
       },
+      // One agent or the QA team: the chat keeps its own setup, like its model.
+      agents: detail.agents === "team" ? ("team" as const) : ("single" as const),
       items: items.sort((a, b) => a.at - b.at).slice(-2000),
     };
   }

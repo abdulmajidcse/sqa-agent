@@ -307,12 +307,12 @@ export function App() {
         providerId: selection.providerId,
         model: selection.model,
         mode,
-        agents: useStore.getState().agents,
+        agents: current.agents,
         screenshots: useStore.getState().screenshots,
         text: goal,
         ...files,
       });
-      startLive(r.runId, goal, extra.names, undefined, selection);
+      startLive(r.runId, goal, extra.names, undefined, selection, current.agents);
       return;
     }
     const selection = useStore.getState().selection;
@@ -331,9 +331,9 @@ export function App() {
     // The project's environment may have been created or re-pointed for this run.
     call<Environment[]>("projects:environments", { projectId }).then((e) => set({ environments: e }));
     // The run may already have emitted updates; the store replays them, and the panels re-read stored state.
-    startLive(r.runId, goal, extra.names, undefined, selection);
-    // The pick was for this chat; the next new chat starts from the default model again.
-    set({ selection: defaultSelection() });
+    startLive(r.runId, goal, extra.names, undefined, selection, useStore.getState().agents);
+    // The picks were for this chat; the next new chat starts from the default model and one agent again.
+    set({ selection: defaultSelection(), agents: "single" });
   };
 
   const resume = async (runId: string) => {

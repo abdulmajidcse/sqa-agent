@@ -95,20 +95,6 @@ export const isSiteUrl = (url: string) => /^https?:\/\//i.test(url);
 
 /** One agent, or the QA team (planner, executor, reviewer) for site testing. */
 export type AgentSetup = "single" | "team";
-const AGENTS_KEY = "sqa.agents";
-const savedAgents = (): AgentSetup => {
-  try {
-    return localStorage.getItem(AGENTS_KEY) === "team" ? "team" : "single";
-  } catch {
-    return "single";
-  }
-};
-export const rememberAgents = (a: AgentSetup) => {
-  try {
-    localStorage.setItem(AGENTS_KEY, a);
-  } catch {}
-};
-
 const SCREENSHOTS_KEY = "sqa.screenshots";
 /** Screenshots as evidence: off unless the user turned them on. */
 const savedScreenshots = (): boolean => {
@@ -148,6 +134,8 @@ export interface LiveRun {
   tabs: Tab[];
   /** Provider and model this chat runs with; a pick in the composer while it is on screen changes only this chat. */
   selection: { providerId: string; model: string } | null;
+  /** One agent or the QA team for this chat; a pick while it is on screen changes only this chat. */
+  agents: AgentSetup;
 }
 
 /** The chat history the main process rebuilds from a run's event log (`runs:chat`). */
@@ -160,6 +148,7 @@ export interface ChatHistory {
   endedAt: number | null;
   usage: LiveRun["usage"];
   selection?: LiveRun["selection"];
+  agents?: AgentSetup;
   items: FeedItem[];
 }
 
@@ -176,7 +165,7 @@ interface Store {
   selection: { providerId: string; model: string } | null;
   /** Mode the next message runs in, picked in the composer (Auto: no approvals). */
   mode: ActionMode;
-  /** Agents for the next new or continued chat, picked in the composer. */
+  /** Agents for the next new chat, picked in the composer; back to one agent once it starts. A chat on screen uses its own `LiveRun.agents`. */
   agents: AgentSetup;
   /** Capture screenshots as evidence for the next new or continued chat (off by default). */
   screenshots: boolean;
@@ -202,7 +191,10 @@ interface Store {
     attachments?: string[],
     history?: ChatHistory,
     selection?: LiveRun["selection"],
+    agents?: AgentSetup,
   ): void;
+  /** Sets one agent or the QA team for the chat on screen, or for the next new chat when none is. */
+  pickAgents(agents: AgentSetup): void;
   /** Sets the model for the chat on screen, or for the next new chat when none is. */
   pickModel(selection: { providerId: string; model: string }): void;
   /** Loads an ended or running chat's conversation from the main process and shows it. */
@@ -230,6 +222,7 @@ const blank = (runId: string, goal: string): LiveRun => ({
   url: "",
   tabs: [],
   selection: null,
+  agents: "single",
 });
 
 const fromHistory = (h: ChatHistory): LiveRun => ({
@@ -241,6 +234,7 @@ const fromHistory = (h: ChatHistory): LiveRun => ({
   startedAt: h.startedAt,
   endedAt: h.endedAt,
   selection: h.selection?.model ? h.selection : null,
+  agents: h.agents ?? "single",
 });
 
 export const useStore = create<Store>((set, get) => {
@@ -255,7 +249,7 @@ export const useStore = create<Store>((set, get) => {
     providers: [],
     selection: null,
     mode: savedMode(),
-    agents: savedAgents(),
+    agents: "single",
     screenshots: savedScreenshots(),
     browserTabs: [],
     browserOpen: savedBrowserOpen(),
@@ -267,11 +261,12 @@ export const useStore = create<Store>((set, get) => {
       set(patch);
       if ("viewRunId" in patch) put(get().chats, patch.viewRunId ?? null);
     },
-    startLive: (runId, goal, attachments, history, selection) => {
+    startLive: (runId, goal, attachments, history, selection, agents) => {
       const prev = history ? fromHistory(history) : get().chats[runId];
       const chat: LiveRun = {
         ...(prev ?? blank(runId, goal)),
         selection: selection ?? prev?.selection ?? null,
+        agents: agents ?? prev?.agents ?? "single",
         state: "UNDERSTANDING_GOAL",
         controller: "ai",
         approval: null,
@@ -298,6 +293,11 @@ export const useStore = create<Store>((set, get) => {
       for (const u of early.get(runId) ?? []) get().apply(runId, u);
       early.delete(runId);
     },
+    pickAgents: (agents) => {
+      const run = get().run;
+      if (!run) return set({ agents });
+      put({ ...get().chats, [run.runId]: { ...run, agents } });
+    },
     pickModel: (selection) => {
       const run = get().run;
       if (!run) return set({ selection });
@@ -310,7 +310,11 @@ export const useStore = create<Store>((set, get) => {
       const chat =
         live && !live.finished
           ? live
-          : { ...fromHistory(history), ...(live?.selection ? { selection: live.selection } : {}) };
+          : {
+              ...fromHistory(history),
+              ...(live?.selection ? { selection: live.selection } : {}),
+              ...(live ? { agents: live.agents } : {}),
+            };
       set({ selectedCaseId: null });
       put({ ...get().chats, [history.runId]: chat }, history.runId);
     },

@@ -1,6 +1,6 @@
 import { Button, Menu, Text } from "@mantine/core";
 import { IconCheck, IconChevronDown, IconRobot, IconUsersGroup, type TablerIcon } from "@tabler/icons-react";
-import { type AgentSetup, rememberAgents, useStore } from "../store";
+import { type AgentSetup, useStore } from "../store";
 
 /** The agent setups the composer offers, in menu order. */
 const SETUPS: { agents: AgentSetup; label: string; help: string; icon: TablerIcon }[] = [
@@ -19,17 +19,15 @@ const SETUPS: { agents: AgentSetup; label: string; help: string; icon: TablerIco
 ];
 
 /**
- * Agents menu in the composer: one agent or the QA team for the next new or continued chat. Fixed while a chat runs,
- * since the team is set up when a run starts.
+ * Agents menu in the composer: one agent or the QA team. Like the model menu, a pick applies only to the chat on
+ * screen (its next follow-up) or to the next new chat; other chats keep theirs, and new chats start with one agent.
+ * Fixed while a chat runs, since the team is set up when a run starts.
  */
 export function AgentsMenu({ disabled }: { disabled?: boolean }) {
-  const agents = useStore((s) => s.agents);
-  const set = useStore((s) => s.set);
+  const agents = useStore((s) => (s.run ? s.run.agents : s.agents));
+  const pickAgents = useStore((s) => s.pickAgents);
   const current = SETUPS.find((s) => s.agents === agents) ?? SETUPS[0]!;
-  const choose = (next: AgentSetup) => {
-    set({ agents: next });
-    rememberAgents(next);
-  };
+  const choose = (next: AgentSetup) => pickAgents(next);
 
   return (
     <Menu position="top-start" width={300} offset={6} withinPortal disabled={disabled}>
