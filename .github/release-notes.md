@@ -1,10 +1,21 @@
+## What's new in 0.2.0
+
+- **Delete chats** from the sidebar (hover a chat, click the trash icon).
+- **Everyday questions stay simple**: a chat that isn't about testing a site gets a plain answer, with no test report,
+  and a short first message like "Hi" can be sent.
+- **Screenshots are optional and off by default**, which makes long test runs much faster. Turn them on with the
+  **Screenshots** button in the composer; without them, evidence is a text record of each page.
+- **Model choice per chat**: picking a model in a chat changes only that chat; new chats start from your default model.
+- **Smoother agent cursor**: each click or keystroke happens after the cursor arrives, so it lands where you see it.
+- Clearer error messages from gateways such as OmniRoute.
+
 ## Install
 
-| System | File |
-| --- | --- |
-| macOS (Apple Silicon) | `SQA.Agent-<version>-arm64.dmg` (or the `.zip`) |
-| Windows (64-bit) | `SQA.Agent.Setup.<version>.exe` |
-| Linux (64-bit) | `SQA.Agent-<version>.AppImage` (any distro) or `sqa-agent_<version>_amd64.deb` (Debian/Ubuntu) |
+| System                | File                                                                                           |
+| --------------------- | ---------------------------------------------------------------------------------------------- |
+| macOS (Apple Silicon) | `SQA.Agent-<version>-arm64.dmg` (or the `.zip`)                                                |
+| Windows (64-bit)      | `SQA.Agent.Setup.<version>.exe`                                                                |
+| Linux (64-bit)        | `SQA.Agent-<version>.AppImage` (any distro) or `sqa-agent_<version>_amd64.deb` (Debian/Ubuntu) |
 
 These builds are not signed with a paid certificate, so the first launch shows a warning.
 
