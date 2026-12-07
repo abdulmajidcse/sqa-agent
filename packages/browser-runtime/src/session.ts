@@ -32,6 +32,11 @@ export interface BrowserHost {
   onPopup(listener: (page: { hostPageId: string; transport: CdpTransport }) => void): void;
   /** Shows the given page in the UI, if the host has one. */
   activate?(hostPageId: string): Promise<void>;
+  /**
+   * Draws the agent's cursor over the visible page and resolves when it has arrived (immediately when nothing is
+   * drawn, e.g. the page is hidden or the user is in control).
+   */
+  showPointer?(p: PointerAction): Promise<void>;
   /** Blocks or unblocks user input to the visible page. */
   setUserInputEnabled?(enabled: boolean): Promise<void>;
   clearData(): Promise<void>;
@@ -111,6 +116,12 @@ export class BrowserSession {
         transport: page.transport,
         guard: this.guard,
         defaultTimeoutMs: this.options.timeoutMs,
+        // Only the tab on screen draws the cursor; background tabs act without waiting.
+        presentPointer: this.options.host.showPointer
+          ? async (p) => {
+              if (this.activeTabId === id) await this.options.host.showPointer?.(p);
+            }
+          : undefined,
       }),
       {
         hostPageId: page.hostPageId,

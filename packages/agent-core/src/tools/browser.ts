@@ -3,6 +3,7 @@ import { BrowserObservation } from "@sqa/shared";
 import { type AnyTool, defineTool } from "@sqa/tool-registry";
 import { z } from "zod";
 import type { ToolContext } from "../context";
+import { pageState } from "./other";
 
 const ElementId = z
   .string()
@@ -349,6 +350,10 @@ export const browserTools: AnyTool<ToolContext>[] = [
     approval: "never",
     mutating: false,
     handler: wrap(async ({ title, fullPage }: { title: string; fullPage: boolean }, ctx) => {
+      if (!ctx.screenshots) {
+        const ev = await pageState(ctx, title);
+        return { evidenceId: ev.id, reference: ev.uri };
+      }
       const shot = await ctx.browser.active.screenshot({ fullPage });
       const ev = await ctx.evidence.screenshot(
         shot.png,

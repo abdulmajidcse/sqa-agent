@@ -49,7 +49,8 @@ import { ErrorBoundary } from "./ErrorBoundary";
 import { Markdown } from "./Markdown";
 import { ModelMenu } from "./ModelMenu";
 import { ModeMenu, useMode } from "./ModeMenu";
-import { duration, GROUP_COLOR, STATE_LABEL, toolMeta } from "./ui";
+import { ScreenshotToggle } from "./ScreenshotToggle";
+import { duration, GROUP_COLOR, stateLabel, toolMeta } from "./ui";
 import { VoiceDictation } from "./VoiceDictation";
 import { WorkspaceMenu } from "./WorkspaceMenu";
 
@@ -423,7 +424,7 @@ export function Conversation({
   };
 
   const waiting = active && !!run.userInput;
-  const minLength = run ? 1 : 3;
+  const minLength = 1;
   const start = async (text = goal) => {
     if (text.trim().length < minLength || busy) return;
     setBusy(true);
@@ -458,7 +459,7 @@ export function Conversation({
             color={active ? "indigo" : run.state === "COMPLETED" ? "teal" : "red"}
             leftSection={active ? <Loader size={9} color="indigo" /> : undefined}
           >
-            {STATE_LABEL[run.state] ?? run.state}
+            {stateLabel(run)}
           </Badge>
         )}
         <div style={{ flex: 1 }} />
@@ -681,6 +682,7 @@ export function Conversation({
             <AttachButton onPicked={attach} />
             <ModeMenu />
             <AgentsMenu disabled={active} />
+            <ScreenshotToggle disabled={active} />
             <WorkspaceMenu />
             <ErrorBoundary label="Model menu">
               <ModelMenu disabled={active} onManage={onManageModels} />

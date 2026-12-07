@@ -192,6 +192,11 @@ export class RunRepository {
     await this.db.update(t.testRuns).set(patch).where(eq(t.testRuns.id, id));
   }
 
+  /** Deletes a run (a chat); its plan, steps, evidence rows, events and reports cascade. Files are the caller's. */
+  async remove(id: string) {
+    await this.db.delete(t.testRuns).where(eq(t.testRuns.id, id));
+  }
+
   /** Full run graph for reports and the UI. */
   detail(id: string) {
     return this.db.query.testRuns.findFirst({

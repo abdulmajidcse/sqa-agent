@@ -24,6 +24,21 @@ function caseStart(ctx: ToolContext) {
   return c?.startedAt ? Date.parse(c.startedAt) : 0;
 }
 
+/**
+ * Evidence without a screenshot: the page's address, title, headings and visible text, redacted. Used when the run has
+ * screenshots off, which skips image capture, masking and PNG files.
+ */
+export async function pageState(ctx: ToolContext, title: string) {
+  const o = await ctx.browser.active.observe({ maxElements: 1, maxTextLines: 60 });
+  return ctx.evidence.json(
+    "page_state",
+    title,
+    { url: o.url, title: o.title, headings: o.headings, visibleText: o.visibleText, dialogs: o.dialogs },
+    { caseId: ctx.step.caseId, stepId: ctx.step.id },
+    "browser",
+  );
+}
+
 export const evidenceTools: AnyTool<ToolContext>[] = [
   defineTool({
     ...base(
@@ -37,6 +52,10 @@ export const evidenceTools: AnyTool<ToolContext>[] = [
     approval: "never",
     mutating: false,
     handler: async ({ title }: { title: string }, ctx) => {
+      if (!ctx.screenshots) {
+        const ev = await pageState(ctx, title);
+        return { evidenceId: ev.id, reference: ev.uri, redaction: "text record (screenshots are off)" };
+      }
       const shot = await ctx.browser.active.screenshot();
       const ev = await ctx.evidence.screenshot(
         shot.png,

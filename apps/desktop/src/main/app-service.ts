@@ -289,6 +289,17 @@ export class AppService {
     return { removed: true, runs: runIds.length, runIds };
   }
 
+  /** Deletes one chat (a run) with its steps, evidence, events and report files. A running chat must be stopped first. */
+  async deleteRun(runId: string) {
+    if (this.active.has(runId)) throw new Error("stop this chat before deleting it");
+    if (!(await this.repos.runs.get(runId))) throw new Error("unknown chat");
+    await this.repos.runs.remove(runId);
+    for (const dir of ["runs", "evidence", "reports"])
+      rmSync(join(this.dataDir, dir, runId), { recursive: true, force: true });
+    this.log.info("chat deleted", { runId });
+    return { removed: true };
+  }
+
   /**
    * Updates an environment. The allowed domains always include the target host. New credential values go to the
    * encrypted store under stable reference names; empty values remove a credential.
@@ -828,6 +839,8 @@ export class AppService {
     model?: string;
     /** One agent or the QA team, picked in the composer; a continued run keeps its own otherwise. */
     agents?: AgentSetup;
+    /** Screenshots as evidence, from the composer; a continued run keeps its own otherwise. */
+    screenshots?: boolean;
     goal: string;
     /** Tokens from `attachFiles`. */
     attachments?: string[];
@@ -901,6 +914,7 @@ export class AppService {
       environmentId: env.id,
       ...(input.mode ? { actionMode: input.mode } : {}),
       ...(input.agents ? { agents: input.agents } : {}),
+      ...(input.screenshots !== undefined ? { screenshots: input.screenshots } : {}),
       providerConfigId: cfg.id,
       providerLabel: `${cfg.displayName} (${cfg.model})`,
       provider,
@@ -932,10 +946,8 @@ export class AppService {
           if (e.type === "tabs") this.push(id, { type: "event", event: "tabs", payload: { tabs: e.tabs } });
           else if (e.type === "navigated")
             this.push(id, { type: "event", event: "navigated", payload: { url: e.url } });
-          else if (e.type === "pointer") {
-            // The agent's cursor, on the tab the user sees.
-            if (session.tabList().find((t) => t.active)?.id === e.tabId) void host.showPointer(e.pointer);
-          } else if (e.type === "dialog")
+          // The agent's cursor is drawn by the session through the host (`showPointer`), which waits for it to arrive.
+          else if (e.type === "dialog")
             this.notify(id, input.goal, {
               kind: "dialog",
               type: e.dialog.type,
@@ -991,6 +1003,7 @@ export class AppService {
     model?: string;
     mode?: ActionMode;
     agents?: AgentSetup;
+    screenshots?: boolean;
     text: string;
     attachments?: string[];
     mentions?: string[];
@@ -1007,6 +1020,7 @@ export class AppService {
       ...(input.model ? { model: input.model } : {}),
       ...(input.mode ? { mode: input.mode } : {}),
       ...(input.agents ? { agents: input.agents } : {}),
+      ...(input.screenshots !== undefined ? { screenshots: input.screenshots } : {}),
       goal: run.goal,
       resumeRunId: run.id,
       followUp: input.text,
@@ -1237,6 +1251,11 @@ export class AppService {
       startedAt: at(detail.startedAt),
       endedAt: detail.endedAt ? at(detail.endedAt) : null,
       usage: { inputTokens: detail.inputTokens, outputTokens: detail.outputTokens, steps: detail.stepCount },
+      // The provider and model this chat last ran with, so reopening it keeps its own model pick.
+      selection: {
+        providerId: detail.providerConfigId,
+        model: /\(([^()]+)\)$/.exec(detail.providerLabel)?.[1] ?? "",
+      },
       items: items.sort((a, b) => a.at - b.at).slice(-2000),
     };
   }

@@ -258,7 +258,8 @@ test("projects: deleting removes the project with its runs, evidence and reports
   const projectId = ((await invoke("projects:list")) as { id: string }[])[0]!.id;
   const runIds = ((await invoke("runs:list", { projectId })) as { id: string }[]).map((r) => r.id);
   expect(runIds.length).toBeGreaterThan(0);
-  for (const id of runIds) expect(existsSync(join(dataDir, "reports", id))).toBe(true);
+  // Test runs have reports; a general chat in the project has none.
+  expect(runIds.some((id) => existsSync(join(dataDir, "reports", id)))).toBe(true);
 
   await ui.getByTestId("edit-project").click();
   const edit = ui.getByRole("dialog", { name: "Edit project" });
@@ -274,7 +275,7 @@ test("projects: deleting removes the project with its runs, evidence and reports
   // Its chats leave the sidebar with it; the no-project space is on screen and has none.
   await expect(ui.getByTestId("no-project")).toHaveAttribute("data-active", "true");
   await expect(ui.getByTestId("chat-item")).toHaveCount(0);
-  await expect(ui.getByText("No runs yet.")).toBeVisible();
+  await expect(ui.getByText("No chats yet.")).toBeVisible();
   for (const runId of runIds) await expect(invoke("runs:chat", { runId })).rejects.toThrow(/unknown run/);
   for (const id of runIds)
     for (const dir of ["runs", "evidence", "reports"]) expect(existsSync(join(dataDir, dir, id))).toBe(false);
@@ -345,6 +346,64 @@ test("general chat: answers without a site, runs a command in the chosen folder 
   });
   await expect(ui.getByRole("link", { name: "Help pages for help pages" })).toBeVisible({ timeout: 60_000 });
   await expect(ui.getByText("Sponsored")).toHaveCount(0);
+});
+
+test("models: a pick in a chat applies to that chat only; new chats start from the default model", async () => {
+  // The chats' run records, across every project (earlier tests may have left one selected).
+  const allRuns = async () => {
+    const ids = ["prj_default", ...((await invoke("projects:list")) as { id: string }[]).map((p) => p.id)];
+    const runs = await Promise.all(ids.map((projectId) => invoke("runs:list", { projectId })));
+    return (runs.flat() as { id: string; providerLabel: string; startedAt: string }[]).sort((a, b) =>
+      b.startedAt.localeCompare(a.startedAt),
+    );
+  };
+  const label = async (runId: string) => (await allRuns()).find((r) => r.id === runId)?.providerLabel;
+  const latest = async () => (await allRuns())[0]!.id;
+  await ui.getByTestId("new-chat").click();
+  await ui.getByTestId("model-menu").click();
+  await ui.getByRole("option", { name: /mock-sqa-1/ }).click();
+  const defaultModel = (await ui.getByTestId("model-menu").textContent())!.trim();
+  await ui.getByLabel("Goal").fill("Hi");
+  await ui.getByRole("button", { name: "Start run" }).click();
+  await expect(ui.getByTestId("agent-state")).toHaveText("COMPLETED", { timeout: 60_000 });
+  const first = await latest();
+
+  // Change the model inside this chat and send a follow-up: only this chat uses it.
+  await ui.getByTestId("model-menu").click();
+  await ui.getByLabel("Search models").fill("chat-only-model");
+  await ui
+    .getByRole("option", { name: /Use “chat-only-model”/ })
+    .first()
+    .click();
+  await expect(ui.getByTestId("model-menu")).toContainText("chat-only-model");
+
+  // A new chat starts from the default model, not the other chat's pick.
+  await ui.getByTestId("new-chat").click();
+  await expect(ui.getByTestId("model-menu")).toHaveText(defaultModel);
+  // Going back to the first chat shows its own model again.
+  await ui.getByTestId("chat-item").filter({ hasText: /^Hi/ }).first().click();
+  await expect(ui.getByTestId("model-menu")).toContainText("chat-only-model");
+  // Picking a model doesn't change the chat's record until it runs with it.
+  expect(await label(first)).toContain("mock-sqa-1");
+});
+
+test("general chat: a one-word greeting is answered without QA steps, and the chat can be deleted", async () => {
+  await ui.getByTestId("new-chat").click();
+  await ui.getByLabel("Goal").fill("Hi");
+  await expect(ui.getByRole("button", { name: "Start run" })).toBeEnabled();
+  await ui.getByRole("button", { name: "Start run" }).click();
+  await expect(ui.getByTestId("agent-state")).toHaveText("COMPLETED", { timeout: 60_000 });
+  await expect(ui.getByTestId("assistant-message").last()).toBeVisible();
+  // A conversation, not a test run: no report card, no report line.
+  await expect(ui.getByTestId("chat-report")).toHaveCount(0);
+  await expect(ui.getByText("Report written (HTML, JSON, JUnit)")).toHaveCount(0);
+
+  const row = ui.locator(".chat-row").filter({ hasText: /^Hi/ }).first();
+  const before = await ui.getByTestId("chat-item").count();
+  await row.hover();
+  await row.getByTestId("chat-delete").click();
+  await ui.getByTestId("chat-delete-confirm").click();
+  await expect(ui.getByTestId("chat-item")).toHaveCount(before - 1);
 });
 
 test("dictation: the mic records, the chosen provider transcribes, and the text lands in the message", async () => {

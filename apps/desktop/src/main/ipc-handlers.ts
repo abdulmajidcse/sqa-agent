@@ -192,6 +192,7 @@ export function registerIpc(app: AppService, appContents: () => WebContents | un
       app.transcribe({ ...i, audio: Buffer.from(i.data, "base64") }),
     "runs:start": (i: Parameters<AppService["startRun"]>[0]) => app.startRun(i),
     "runs:cancel": ({ runId }: { runId: string }) => app.cancelRun(runId),
+    "runs:remove": ({ runId }: { runId: string }) => app.deleteRun(runId),
     "runs:list": ({ projectId }: { projectId: string }) => app.repos.runs.listForProject(projectId),
     "runs:detail": async ({ runId }: { runId: string }) => {
       const d = await app.repos.runs.detail(runId);

@@ -138,7 +138,7 @@ loosen the domain allow-list or disabled tools. The network guard (`guardActive`
 requests outside an approved action window, a sign-in window, or a user takeover: always for `read_only` and `ask`,
 never for `full` / `autonomous`, and for `auto` only on production-like targets.
 
-Projects are only a name (`ProjectDialog`). Chats and browsing need no project: they use the hidden built-in project `prj_default` ("No project"; `DEFAULT_PROJECT_ID` in storage, `NO_PROJECT_ID` in `src/shared/channels.ts`), created by `init`, left out of `projects:list` and never deletable. Deleting a project deletes its chats; `projects:remove` returns their ids so the renderer drops them. `runs:start` without `environmentId` resolves the target
+Projects are only a name (`ProjectDialog`). Chats and browsing need no project: they use the hidden built-in project `prj_default` ("No project"; `DEFAULT_PROJECT_ID` in storage, `NO_PROJECT_ID` in `src/shared/channels.ts`), created by `init`, left out of `projects:list` and never deletable. Deleting a project deletes its chats; `projects:remove` returns their ids so the renderer drops them. A single stopped chat is deleted from the sidebar (`runs:remove` → `AppService.deleteRun`; a running one must be stopped first). `runs:start` without `environmentId` resolves the target
 (`AppService.resolveEnvironment`): the first http(s) URL in the message, else the page open in the project's user
 browser, else the project's existing environment, else the start fails asking for an address. The project keeps one
 environment, re-pointed when the host changes (kind from `classifyUrl`, only that host allowed). Sign-in details come
@@ -214,7 +214,7 @@ a temp file: data: URLs over 2 MB fail.
 General chat: a message that isn't about testing a site (`aboutTesting` in `AppService.resolveEnvironment`) runs
 against the project's hidden "General chat" environment (`about:blank`, kind production, allowedDomains `["*"]`;
 filtered out of `projects:environments`). A text-only model reply with no open cases ends the run as COMPLETED with the
-text as summary; answers render through `Markdown.tsx` (React elements only, http(s) links open as browser tabs).
+text as summary and writes no report (no `report_generated`); the status line says "Working" instead of testing phases (`stateLabel` in `ui.tsx`) and a one-word message such as "Hi" is accepted (`goal` min 1); answers render through `Markdown.tsx` (React elements only, http(s) links open as browser tabs).
 `agent-core/src/tools/web.ts`: `web_search` (DuckDuckGo HTML endpoint via POST, ads skipped) and `web_fetch` (GET,
 no cookies, text only). `tools/system.ts`: `system_run_command` (risk `execute`: Auto runs it, Accept changes / Ask
 first / `auto` ask, Read-only denies; the env loses `SQA_*`, `ELECTRON_*` and `*_KEY|_TOKEN|_SECRET|PASSWORD`; killed
@@ -245,6 +245,19 @@ Electron system notifications, sent only when the app window isn't focused (`App
 chat. The browser pane is hidden by default (`browserOpen` in the store, remembered in localStorage, title-bar button
 and ⇧⌘B); it opens by itself when the chat on screen first navigates to an http(s) page or hands the user control, so
 general chats never show it. When it unmounts it reports `browser:bounds` with `visible: false` to hide the native view.
+
+Screenshots: off by default (`ScreenshotToggle.tsx` in the composer, localStorage `sqa.screenshots`, sent as
+`screenshots` on `runs:start` / `runs:continue`, stored in `test_runs.screenshots`). Off, `evidence_capture` and
+`browser_screenshot` record a `page_state` evidence item (url, title, headings, visible text) instead of an image, so
+PASS still has evidence, and `check_visual` is not offered.
+
+Model picks are per chat: `LiveRun.selection` holds the chat's provider + model (restored from `runs:chat`
+`selection`, which reads the run's `providerConfigId` / `providerLabel`; a continued run updates both). The store's
+`selection` is only the pick for the next new chat and resets to the default provider's saved model once it starts.
+
+The agent cursor waits for itself: `BrowserTab.point` awaits the host's `showPointer` (bounded by `POINTER_WAIT_MS`)
+before dispatching input, so the click lands under the cursor; `CURSOR_PAGE`'s `move` glides 120–380 ms by distance,
+resolves on arrival, clamps to the pane, fades after idle, and honours reduced motion.
 
 Secrets (API keys, passwords, OTP codes) never enter SQLite, logs, evidence, reports or model context; they go through a
 credential-store abstraction backed by Electron `safeStorage` (`keytar` is archived — don't use it), with env-var

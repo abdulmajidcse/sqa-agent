@@ -310,7 +310,12 @@ function toProviderError(error: unknown): ProviderError {
   if (error instanceof ProviderError) return error;
   const e = error as Error & { status?: number; status_code?: number; name?: string };
   const status = e.status ?? e.status_code;
-  const message = e.message || String(error);
+  // LangChain appends its own troubleshooting link; the UI never mentions LangChain.
+  let message = (e.message || String(error)).replace(/\s*Troubleshooting URL:.*$/s, "").trim();
+  // A gateway (OmniRoute) accepted our key but has no working upstream account for the model's route.
+  if (/no active credentials for provider/i.test(message))
+    message +=
+      " — the gateway accepted the API key, but the upstream provider this model routes to has no active account; add or enable one in the gateway, or pick another model.";
   if (e.name === "AbortError" || e.name === "TimeoutError" || /timed? ?out/i.test(e.name ?? ""))
     return new ProviderError("request timed out", "timeout", true);
   if (status === 401 || status === 403) return new ProviderError(message, "auth", false, status);

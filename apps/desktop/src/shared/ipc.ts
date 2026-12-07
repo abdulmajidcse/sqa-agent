@@ -187,7 +187,9 @@ export const invokeSchemas = {
       model: z.string().min(1).max(200).optional(),
       /** One agent or the QA team (planner, executor, reviewer), chosen in the composer. */
       agents: AgentSetup.optional(),
-      goal: z.string().min(3).max(MAX_GOAL_LENGTH),
+      /** Capture screenshots as evidence (off by default), chosen in the composer. */
+      screenshots: z.boolean().optional(),
+      goal: z.string().trim().min(1).max(MAX_GOAL_LENGTH),
       /** Tokens returned by `attachments:pick`. */
       attachments: z.array(Id).max(MAX_ATTACHMENTS).optional(),
       /** Project knowledge documents mentioned with `@`. */
@@ -237,6 +239,8 @@ export const invokeSchemas = {
     .strict(),
   "runs:cancel": z.object({ runId: Id }).strict(),
   "runs:list": z.object({ projectId: Id }).strict(),
+  /** Deletes a stopped chat with its steps, evidence, events and reports. */
+  "runs:remove": z.object({ runId: Id }).strict(),
   "runs:detail": z.object({ runId: Id }).strict(),
   "runs:resumeInfo": z.object({ runId: Id }).strict(),
   "runs:resume": z
@@ -251,6 +255,7 @@ export const invokeSchemas = {
       model: z.string().min(1).max(200).optional(),
       mode: ActionMode.optional(),
       agents: AgentSetup.optional(),
+      screenshots: z.boolean().optional(),
       text: z.string().min(1).max(MAX_GOAL_LENGTH),
       attachments: z.array(Id).max(MAX_ATTACHMENTS).optional(),
       mentions: z.array(Id).max(MAX_ATTACHMENTS).optional(),

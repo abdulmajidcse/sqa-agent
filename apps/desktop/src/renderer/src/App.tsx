@@ -17,10 +17,11 @@ import { Knowledge } from "./components/Knowledge";
 import { RunPanels } from "./components/RunPanels";
 import { Settings } from "./components/Settings";
 import { ProjectDialog, Sidebar } from "./components/Sidebar";
-import { EnvBadge, STATE_LABEL } from "./components/ui";
+import { EnvBadge, stateLabel } from "./components/ui";
 import {
   type ChatHistory,
   type Environment,
+  type LiveRun,
   type Provider,
   rememberBrowserOpen,
   type UserTab,
@@ -100,7 +101,7 @@ function TitleBar({
             }}
           />
           <Text size="xs" c="var(--app-text-2)">
-            {STATE_LABEL[run.state] ?? run.state}
+            {stateLabel(run)}
           </Text>
         </Group>
       )}
@@ -156,6 +157,20 @@ function StatusBar() {
       </Group>
     </Group>
   );
+}
+
+/** The default provider's saved model: where every new chat starts. */
+function defaultSelection() {
+  const { providers } = useStore.getState();
+  const p = providers.find((x) => x.isDefault) ?? providers[0];
+  return p ? { providerId: p.id, model: p.model } : null;
+}
+
+/** The model a chat runs with: its own pick, else the default (when its provider was removed or it never had one). */
+function chatSelection(chat: LiveRun | undefined) {
+  const { providers } = useStore.getState();
+  const own = chat?.selection;
+  return own && providers.some((p) => p.id === own.providerId) ? own : defaultSelection();
 }
 
 export function App() {
@@ -285,7 +300,7 @@ export function App() {
       return;
     }
     if (current?.finished) {
-      const selection = useStore.getState().selection;
+      const selection = chatSelection(current);
       if (!selection) throw new Error("Add a model provider in Settings first.");
       const r = await call<{ runId: string }>("runs:continue", {
         runId: current.runId,
@@ -293,10 +308,11 @@ export function App() {
         model: selection.model,
         mode,
         agents: useStore.getState().agents,
+        screenshots: useStore.getState().screenshots,
         text: goal,
         ...files,
       });
-      startLive(r.runId, goal, extra.names);
+      startLive(r.runId, goal, extra.names, undefined, selection);
       return;
     }
     const selection = useStore.getState().selection;
@@ -308,17 +324,20 @@ export function App() {
       model: selection.model,
       mode,
       agents: useStore.getState().agents,
+      screenshots: useStore.getState().screenshots,
       goal,
       ...files,
     });
     // The project's environment may have been created or re-pointed for this run.
     call<Environment[]>("projects:environments", { projectId }).then((e) => set({ environments: e }));
     // The run may already have emitted updates; the store replays them, and the panels re-read stored state.
-    startLive(r.runId, goal, extra.names);
+    startLive(r.runId, goal, extra.names, undefined, selection);
+    // The pick was for this chat; the next new chat starts from the default model again.
+    set({ selection: defaultSelection() });
   };
 
   const resume = async (runId: string) => {
-    const selection = useStore.getState().selection;
+    const selection = chatSelection(useStore.getState().chats[runId]);
     if (!selection) throw new Error("Add a model provider in Settings first.");
     const r = await call<{ runId: string }>("runs:resume", {
       runId,
@@ -326,7 +345,7 @@ export function App() {
       model: selection.model,
     });
     const history = await call<ChatHistory>("runs:chat", { runId });
-    startLive(r.runId, "", undefined, history);
+    startLive(r.runId, "", undefined, history, selection);
   };
 
   const live = run && !run.finished;

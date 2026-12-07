@@ -155,6 +155,8 @@ export interface RunOptions {
   knowledge: KnowledgeRetriever;
   downloads: DownloadAnalyzer;
   baselines?: import("@sqa/evidence-service").VisualBaselines;
+  /** Capture screenshots as evidence; off (the default), evidence is a text record of the page. */
+  screenshots?: boolean;
   human: HumanInterface;
   budgets?: Partial<Budgets>;
   onUpdate?: (u: RunUpdate) => void;
@@ -440,6 +442,7 @@ export class AgentRuntime {
       knowledge: this.o.knowledge,
       downloads: this.o.downloads,
       baselines: this.o.baselines,
+      screenshots: this.o.screenshots === true,
       human: { requestUserInput: (r) => this.askUser(r.kind, r.prompt) },
       step: { id: "", caseId: null, seq: 0 },
       emit: (type, payload) => this.event(type, payload).then(() => this.update({ type: "plan" })),
@@ -763,7 +766,9 @@ export class AgentRuntime {
   private async loopUntilDone() {
     const offered = this.o.registry
       .available(this.o.environment.effectiveKind, this.o.toolSettings)
-      .filter((t) => t.category !== "system" || !!this.o.workspace);
+      .filter((t) => t.category !== "system" || !!this.o.workspace)
+      // Visual comparison needs screenshots.
+      .filter((t) => t.name !== "check_visual" || this.o.screenshots === true);
     const offeredNames = new Set(offered.map((t) => t.name));
     this.offeredNames = [...offeredNames];
     // A team run offers every member the same list (a stable, cacheable prefix) plus the handoff tool.
@@ -1705,6 +1710,8 @@ export class AgentRuntime {
     await this.o.repos.runs.update(this.o.runId, { state: this.machine.state });
     const coverage = this.coverageNote(closed);
     if (summary) this.say(coverage ? `${summary}\n\n${coverage}` : summary);
+    // A general chat (a question answered, no test cases) is a conversation, not a test run: no report.
+    if (this.o.environment.baseUrl === "about:blank" && this.plan.cases.size === 0) return;
     try {
       const files = await this.o.generateReport(this.o.runId);
       await this.event("report_generated", { files: files.map((f) => f.format) });
