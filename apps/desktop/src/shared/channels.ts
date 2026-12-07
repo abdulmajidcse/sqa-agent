@@ -43,6 +43,7 @@ export const INVOKE_CHANNELS = [
   "runs:start",
   "runs:cancel",
   "runs:list",
+  "runs:remove",
   "runs:detail",
   "runs:approve",
   "runs:resumeInfo",

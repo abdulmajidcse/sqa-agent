@@ -12,10 +12,17 @@ interface ModelListing {
 /**
  * Model menu in the composer, like the model switch of chat assistants: lists each saved provider's models (the
  * provider's own list when it answers, the built-in suggestions otherwise) and accepts a typed model name. The pick
- * applies to the next run only; the provider's saved model in Settings is not changed.
+ * applies only to the chat on screen (or the next new chat): other chats, and new chats after this one, keep or start
+ * from the default provider's saved model. Settings is not changed.
  */
 export function ModelMenu({ disabled, onManage }: { disabled?: boolean; onManage: () => void }) {
-  const { providers, selection, set } = useStore();
+  const { providers, set, pickModel } = useStore();
+  const draft = useStore((s) => s.selection);
+  const chatPick = useStore((s) => s.run?.selection ?? null);
+  const onChat = useStore((s) => !!s.run);
+  // A chat shows the model it runs with; a new chat shows the pick for it (the default provider's model).
+  const valid = (x: typeof draft) => !!x && providers.some((p) => p.id === x.providerId);
+  const selection = onChat && valid(chatPick) ? chatPick : draft;
   const [lists, setLists] = useState<Record<string, ModelListing>>({});
   const [search, setSearch] = useState("");
   const combobox = useCombobox({
@@ -25,10 +32,10 @@ export function ModelMenu({ disabled, onManage }: { disabled?: boolean; onManage
 
   // Keep the selection pointing at a saved provider (the default one first).
   useEffect(() => {
-    if (selection && providers.some((p) => p.id === selection.providerId)) return;
+    if (draft && providers.some((p) => p.id === draft.providerId)) return;
     const p = providers.find((x) => x.isDefault) ?? providers[0];
     set({ selection: p ? { providerId: p.id, model: p.model } : null });
-  }, [providers, selection, set]);
+  }, [providers, draft, set]);
 
   // Model lists are fetched once per provider, when the menu first opens.
   const opened = combobox.dropdownOpened;
@@ -66,7 +73,8 @@ export function ModelMenu({ disabled, onManage }: { disabled?: boolean; onManage
   const choose = (value: string) => {
     const [providerId, ...rest] = value.split("\u0000");
     const model = rest.join("\u0000");
-    if (providerId && model) set({ selection: { providerId, model } });
+    // Only the chat on screen (or the next new chat) changes; other chats keep their own model.
+    if (providerId && model) pickModel({ providerId, model });
     combobox.closeDropdown();
   };
 

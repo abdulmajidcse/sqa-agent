@@ -231,8 +231,10 @@ export class ElectronBrowserHost implements BrowserHost {
   }
 
   /**
-   * Shows where the agent acts on the visible page (viewport CSS pixels): the cursor glides there, and a click or
-   * keystroke ripples. Hidden while the user controls the browser, so it never takes their clicks.
+   * Shows where the agent acts on the visible page (viewport CSS pixels): the cursor glides there (faster for short
+   * hops) and the returned promise resolves when it has arrived, so the action happens under the cursor; a click
+   * ripples, typing shows a caret badge. Hidden while the user controls the browser, so it never takes their clicks.
+   * Points are clamped to the pane, and the cursor fades out when the agent stops acting.
    */
   async showPointer(p: { kind: "click" | "hover" | "type" | "scroll"; x: number; y: number }) {
     if (this.userInput || !this.visible || this.bounds.width <= 0) return;
@@ -248,9 +250,14 @@ export class ElectronBrowserHost implements BrowserHost {
     this.layout();
     await this.cursorReady;
     if (this.cursor.webContents.isDestroyed()) return;
-    // Only numbers and a fixed kind reach the cursor page.
+    // Only clamped numbers and a fixed kind reach the cursor page.
+    const clamp = (v: number, max: number) =>
+      Math.round(Math.min(Math.max(Number(v) || 0, 0), Math.max(max - 1, 0)));
+    const kind = ["click", "hover", "type", "scroll"].includes(p.kind) ? p.kind : "hover";
     await this.cursor.webContents
-      .executeJavaScript(`move(${Number(p.x) || 0}, ${Number(p.y) || 0}, ${JSON.stringify(p.kind)})`)
+      .executeJavaScript(
+        `move(${clamp(p.x, this.bounds.width)}, ${clamp(p.y, this.bounds.height)}, ${JSON.stringify(kind)})`,
+      )
       .catch(() => undefined);
   }
 
@@ -294,15 +301,30 @@ export class ElectronBrowserHost implements BrowserHost {
   }
 }
 
-/** The cursor overlay: an arrow that glides to each action, with a ripple for clicks and a caret badge for typing. */
+/**
+ * The cursor overlay: an arrow that glides to each action and resolves `move` when it arrives (the glide takes
+ * 120-380 ms by distance), a ripple for clicks, a caret badge for typing, a wheel badge for scrolling. It fades out
+ * after a few idle seconds and fades in at the next action from where it was.
+ */
 const CURSOR_PAGE = `<!doctype html><html><head><meta charset="utf-8"><style>
 html,body{margin:0;height:100%;background:transparent;overflow:hidden;pointer-events:none}
-#c{position:absolute;left:0;top:0;width:26px;height:26px;transform:translate(-40px,-40px);transition:transform .35s cubic-bezier(.2,.8,.2,1);filter:drop-shadow(0 1px 2px rgba(0,0,0,.45))}
+#c{position:absolute;left:0;top:0;width:26px;height:26px;transform:translate(-40px,-40px);transition-property:transform,opacity;transition-timing-function:cubic-bezier(.2,.8,.2,1),ease;transition-duration:.3s,.25s;filter:drop-shadow(0 1px 2px rgba(0,0,0,.45));will-change:transform;opacity:0}
+#c.press svg{transform:scale(.86)}
+svg{transition:transform .12s;transform-origin:4px 3px}
 #b{position:absolute;left:18px;top:18px;padding:1px 6px;border-radius:8px;background:#4f46e5;color:#fff;font:600 10px system-ui;white-space:nowrap;opacity:0;transition:opacity .2s}
-.r{position:absolute;width:12px;height:12px;margin:-6px 0 0 -6px;border-radius:50%;border:2px solid #4f46e5;background:rgba(79,70,229,.25);animation:r .6s ease-out forwards}
-@keyframes r{to{transform:scale(3.4);opacity:0}}
+.r{position:absolute;width:12px;height:12px;margin:-6px 0 0 -6px;border-radius:50%;border:2px solid #4f46e5;background:rgba(79,70,229,.25);animation:r .55s ease-out forwards}
+@keyframes r{to{transform:scale(3.2);opacity:0}}
+@media (prefers-reduced-motion: reduce){#c{transition-duration:0s,.15s}.r{animation-duration:.01s}}
 </style></head><body><div id="c"><svg width="26" height="26" viewBox="0 0 24 24"><path d="M4 2.5l15 8.6-6.6 1.7 3.9 6.9-2.6 1.5-3.9-6.9-4.8 4.6z" fill="#fff" stroke="#111827" stroke-width="1.4" stroke-linejoin="round"/></svg><div id="b"></div></div><script>
-const c=document.getElementById("c"),b=document.getElementById("b");const L={click:"",hover:"",type:"Typing",scroll:"Scrolling"};let t;
-function move(x,y,k){c.style.transform="translate("+(x-4)+"px,"+(y-3)+"px)";b.textContent=L[k]||"";b.style.opacity=L[k]?1:0;clearTimeout(t);t=setTimeout(()=>{b.style.opacity=0},1600);
-if(k==="click"||k==="type")setTimeout(()=>{const r=document.createElement("div");r.className="r";r.style.left=x+"px";r.style.top=y+"px";document.body.appendChild(r);setTimeout(()=>r.remove(),700)},350)}
+const c=document.getElementById("c"),b=document.getElementById("b");const L={click:"",hover:"",type:"Typing",scroll:"Scrolling"};
+const reduce=matchMedia("(prefers-reduced-motion: reduce)").matches;let px=null,py=null,badge,idle;
+function ripple(x,y){const r=document.createElement("div");r.className="r";r.style.left=x+"px";r.style.top=y+"px";document.body.appendChild(r);setTimeout(()=>r.remove(),600)}
+function move(x,y,k){
+  const d=px===null?0:Math.hypot(x-px,y-py);const ms=reduce||px===null?0:Math.round(Math.min(380,Math.max(120,d*0.6)));
+  if(px===null){c.style.transitionDuration="0s,.25s";c.style.transform="translate("+(x-4)+"px,"+(y-3)+"px)";c.getBoundingClientRect()}
+  c.style.transitionDuration=ms/1000+"s,.25s";c.style.opacity=1;c.style.transform="translate("+(x-4)+"px,"+(y-3)+"px)";px=x;py=y;
+  b.textContent=L[k]||"";b.style.opacity=L[k]?1:0;clearTimeout(badge);badge=setTimeout(()=>{b.style.opacity=0},1400);
+  clearTimeout(idle);idle=setTimeout(()=>{c.style.opacity=0},4000);
+  return new Promise((done)=>setTimeout(()=>{if(k==="click"||k==="type"){c.classList.add("press");ripple(x,y);setTimeout(()=>c.classList.remove("press"),120)}done(true)},ms));
+}
 </script></body></html>`;

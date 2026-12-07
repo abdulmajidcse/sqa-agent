@@ -73,5 +73,11 @@ export const MIGRATIONS: { tag: string; statements: string[] }[] = [
       "UPDATE `provider_configs` SET `display_name` = trim(replace(`display_name`, '(LangChain)', '')) WHERE `display_name` LIKE '%(LangChain)%';",
       "UPDATE `test_runs` SET `provider_label` = replace(`provider_label`, ' (LangChain)', '') WHERE `provider_label` LIKE '%(LangChain)%';"
     ]
+  },
+  {
+    "tag": "0006_aspiring_marvel_zombies",
+    "statements": [
+      "ALTER TABLE `test_runs` ADD `screenshots` integer;"
+    ]
   }
 ];

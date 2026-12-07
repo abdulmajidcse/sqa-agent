@@ -13,7 +13,7 @@ import { buildReportModel, renderDocx, renderMarkdown } from "@sqa/report-engine
 import { Redactor, silentLogger } from "@sqa/shared";
 import { createRepositories, MemoryCredentialStore, openStorage, type Storage } from "@sqa/storage";
 import { strFromU8, unzipSync } from "fflate";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { type ApprovalRequest, createRun, type HumanInterface, type RunUpdate, reportInput } from "../src";
 
 const require = createRequire(import.meta.url);
@@ -97,6 +97,9 @@ interface Live {
   budgets: Partial<import("../src/guards").Budgets>;
 }
 
+/** Screenshots for `runJourney` runs; off, like the app's default. Tests that check images turn it on. */
+let journeyScreenshots = false;
+
 async function runJourney(
   goal: string,
   kind: "local" | "production",
@@ -122,6 +125,7 @@ async function runJourney(
     providerLabel: live?.label ?? "Deterministic mock (mock-sqa-1)",
     provider: live?.provider ?? provider ?? new MockProvider(),
     ...(agents ? { agents } : {}),
+    screenshots: journeyScreenshots,
     budgets: live?.budgets,
     system: SYSTEM_PROMPT,
     goal,
@@ -149,6 +153,12 @@ async function runJourney(
 }
 
 describe("journey 1: login flow on the local demo", () => {
+  beforeAll(() => {
+    journeyScreenshots = true;
+  });
+  afterAll(() => {
+    journeyScreenshots = false;
+  });
   it("discovers, tests, pauses for OTP, records honest statuses and writes reconciled reports", async () => {
     const { state, detail, updates, repos, runId } = await runJourney(
       "Test the complete login flow and give me a report.",
@@ -210,6 +220,22 @@ describe("journey 1: login flow on the local demo", () => {
     const shots = detail.evidence.filter((e) => e.type === "screenshot");
     expect(shots.length).toBeGreaterThanOrEqual(4);
     expect(existsSync(join(dir, "evidence", runId, shots[0]!.storagePath!))).toBe(true);
+  }, 120_000);
+});
+
+describe("screenshots off (the default)", () => {
+  it("records evidence as a text record of the page, takes no screenshots, and PASS still needs that evidence", async () => {
+    const { state, detail } = await runJourney("Test the complete login flow and give me a report.", "local");
+    expect(state).toBe("COMPLETED");
+    expect(detail.evidence.filter((e) => e.type === "screenshot")).toHaveLength(0);
+    const pages = detail.evidence.filter((e) => e.type === "page_state");
+    expect(pages.length).toBeGreaterThanOrEqual(4);
+    expect((pages[0]!.inline as { url: string }).url).toContain("http");
+    expect(detail.cases.find((c) => c.title === "Sign-in with valid credentials succeeds")?.status).toBe(
+      "PASS",
+    );
+    // Visual comparison needs screenshots, so it is not offered.
+    expect(detail.steps.some((s) => s.tool === "check_visual")).toBe(false);
   }, 120_000);
 });
 
@@ -869,6 +895,12 @@ describe("QA team: planner, executor and reviewer", () => {
 });
 
 describe("quality checks journey", () => {
+  beforeAll(() => {
+    journeyScreenshots = true;
+  });
+  afterAll(() => {
+    journeyScreenshots = false;
+  });
   it("audits accessibility in the isolated world, records visual baselines and timings, and fails the defect", async () => {
     const first = await runJourney(
       "Check accessibility, visual appearance and performance of the help pages.",
@@ -1308,6 +1340,12 @@ describe("project memory", () => {
 });
 
 describe("visual baselines across runs", () => {
+  beforeAll(() => {
+    journeyScreenshots = true;
+  });
+  afterAll(() => {
+    journeyScreenshots = false;
+  });
   it("reports a change against the stored baseline, and accepting the run's screenshot clears it", async () => {
     const project = await setup("production", true, "/help");
     const goal = "Check visual appearance of the help pages.";

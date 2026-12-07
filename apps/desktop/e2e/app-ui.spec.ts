@@ -198,6 +198,10 @@ test("popups become tabs, off-site navigation is blocked, evidence and reports o
   await createProject(ui);
   await ui.getByTestId("model-menu").click();
   await ui.getByRole("option", { name: /mock-sqa-1/ }).click();
+  // Screenshots are off by default (evidence is then a text record); this run checks the image viewer.
+  await expect(ui.getByTestId("screenshots-toggle")).toHaveAttribute("aria-pressed", "false");
+  await ui.getByTestId("screenshots-toggle").click();
+  await expect(ui.getByTestId("screenshots-toggle")).toHaveAttribute("aria-pressed", "true");
   await ui.getByLabel("Goal").fill(`Test the complete login flow of ${demo.url}/ and give me a report.`);
   await ui.getByRole("button", { name: "Start run" }).click();
   await signIn(ui);
@@ -267,6 +271,8 @@ test("visual baselines: a changed view is accepted as the new baseline from the 
     await ui.getByRole("tab", { name: /Evidence/ }).click();
     return ui.getByTestId("visual-review");
   };
+  // Visual comparison needs screenshots (turned on by the evidence test above, and remembered).
+  await expect(ui.getByTestId("screenshots-toggle")).toHaveAttribute("aria-pressed", "true");
   let review = await run();
   await expect(review.locator('[data-outcome="baseline_created"]')).toHaveCount(2);
   await expect(review.getByText("Current baseline")).toHaveCount(2);

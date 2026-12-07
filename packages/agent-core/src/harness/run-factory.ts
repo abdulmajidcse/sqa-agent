@@ -64,6 +64,8 @@ export interface StartRunInput {
   actionMode?: ActionMode;
   /** One agent or the QA team, picked in the composer; a resumed run keeps its own unless one is picked. */
   agents?: AgentSetup;
+  /** Capture screenshots as evidence (off by default: faster); a resumed run keeps its own unless one is picked. */
+  screenshots?: boolean;
   /** Folder for commands and files on the user's computer; omitted, the system tools are not offered. */
   workspace?: string;
   /** Called once the browser session exists, before the run starts (e.g. to attach the UI). */
@@ -83,6 +85,7 @@ export async function createRun(input: StartRunInput) {
     input.actionMode ??
     ActionMode.catch("auto").parse((restore ? restore.detail.actionMode : env.actionMode) ?? "auto");
   const agents = input.agents ?? AgentSetup.catch("single").parse(restore?.detail.agents ?? "single");
+  const screenshots = input.screenshots ?? restore?.detail.screenshots ?? false;
   const scope =
     input.scope ?? (project.defaultScope as ScopeProfile | null) ?? defaultScope(cls.effective, actionMode);
   if (restore && (restore.detail.projectId !== project.id || restore.detail.environmentId !== env.id))
@@ -99,6 +102,7 @@ export async function createRun(input: StartRunInput) {
         effectiveEnvironmentKind: cls.effective,
         actionMode,
         agents,
+        screenshots,
       });
   if (input.followUp && !restore) throw new Error("a follow-up needs the run it continues");
   // An explicit mode lifts the read-only audit scope "auto" gives production, as it does for a new run.
@@ -111,7 +115,11 @@ export async function createRun(input: StartRunInput) {
       state: input.followUp ? "UNDERSTANDING_GOAL" : "RECOVERING",
       actionMode,
       agents,
+      screenshots,
       scope: runScope,
+      // The chat's model is whatever it last ran with.
+      providerConfigId: input.providerConfigId,
+      providerLabel: input.providerLabel,
     });
   const runDir = join(input.dataDir, "runs", run.id);
   const redactor = new Redactor();
@@ -203,6 +211,7 @@ export async function createRun(input: StartRunInput) {
     fixtures,
     knowledge: input.knowledge(cls.effective),
     downloads: input.downloads,
+    screenshots,
     baselines: new VisualBaselines(join(input.dataDir, "baselines", project.id)),
     human: input.human,
     budgets: input.budgets,

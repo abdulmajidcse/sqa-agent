@@ -109,6 +109,21 @@ export const rememberAgents = (a: AgentSetup) => {
   } catch {}
 };
 
+const SCREENSHOTS_KEY = "sqa.screenshots";
+/** Screenshots as evidence: off unless the user turned them on. */
+const savedScreenshots = (): boolean => {
+  try {
+    return localStorage.getItem(SCREENSHOTS_KEY) === "on";
+  } catch {
+    return false;
+  }
+};
+export const rememberScreenshots = (on: boolean) => {
+  try {
+    localStorage.setItem(SCREENSHOTS_KEY, on ? "on" : "off");
+  } catch {}
+};
+
 export const rememberMode = (m: ActionMode) => {
   try {
     localStorage.setItem(MODE_KEY, m);
@@ -131,6 +146,8 @@ export interface LiveRun {
   endedAt: number | null;
   url: string;
   tabs: Tab[];
+  /** Provider and model this chat runs with; a pick in the composer while it is on screen changes only this chat. */
+  selection: { providerId: string; model: string } | null;
 }
 
 /** The chat history the main process rebuilds from a run's event log (`runs:chat`). */
@@ -142,6 +159,7 @@ export interface ChatHistory {
   startedAt: number;
   endedAt: number | null;
   usage: LiveRun["usage"];
+  selection?: LiveRun["selection"];
   items: FeedItem[];
 }
 
@@ -151,12 +169,17 @@ interface Store {
   projectId: string;
   environments: Environment[];
   providers: Provider[];
-  /** Provider and model the next message uses, picked in the composer. The model defaults to the provider's saved one. */
+  /**
+   * Provider and model for a new chat, picked in the composer; it resets to the default provider's saved model once
+   * that chat starts. A chat on screen uses its own `LiveRun.selection` instead.
+   */
   selection: { providerId: string; model: string } | null;
   /** Mode the next message runs in, picked in the composer (Auto: no approvals). */
   mode: ActionMode;
   /** Agents for the next new or continued chat, picked in the composer. */
   agents: AgentSetup;
+  /** Capture screenshots as evidence for the next new or continued chat (off by default). */
+  screenshots: boolean;
   /** The user's own browser tabs for the current project. */
   browserTabs: UserTab[];
   /**
@@ -173,7 +196,15 @@ interface Store {
   selectedCaseId: string | null;
   set(patch: Partial<Omit<Store, "run" | "chats">>): void;
   /** A run that just started (or continued): shows it, keeping its earlier conversation if it was loaded. */
-  startLive(runId: string, goal: string, attachments?: string[], history?: ChatHistory): void;
+  startLive(
+    runId: string,
+    goal: string,
+    attachments?: string[],
+    history?: ChatHistory,
+    selection?: LiveRun["selection"],
+  ): void;
+  /** Sets the model for the chat on screen, or for the next new chat when none is. */
+  pickModel(selection: { providerId: string; model: string }): void;
   /** Loads an ended or running chat's conversation from the main process and shows it. */
   openChat(history: ChatHistory): void;
   apply(runId: string, u: RunUpdate): void;
@@ -198,6 +229,7 @@ const blank = (runId: string, goal: string): LiveRun => ({
   endedAt: null,
   url: "",
   tabs: [],
+  selection: null,
 });
 
 const fromHistory = (h: ChatHistory): LiveRun => ({
@@ -208,6 +240,7 @@ const fromHistory = (h: ChatHistory): LiveRun => ({
   finished: h.finished,
   startedAt: h.startedAt,
   endedAt: h.endedAt,
+  selection: h.selection?.model ? h.selection : null,
 });
 
 export const useStore = create<Store>((set, get) => {
@@ -223,6 +256,7 @@ export const useStore = create<Store>((set, get) => {
     selection: null,
     mode: savedMode(),
     agents: savedAgents(),
+    screenshots: savedScreenshots(),
     browserTabs: [],
     browserOpen: savedBrowserOpen(),
     chats: {},
@@ -233,10 +267,11 @@ export const useStore = create<Store>((set, get) => {
       set(patch);
       if ("viewRunId" in patch) put(get().chats, patch.viewRunId ?? null);
     },
-    startLive: (runId, goal, attachments, history) => {
+    startLive: (runId, goal, attachments, history, selection) => {
       const prev = history ? fromHistory(history) : get().chats[runId];
       const chat: LiveRun = {
         ...(prev ?? blank(runId, goal)),
+        selection: selection ?? prev?.selection ?? null,
         state: "UNDERSTANDING_GOAL",
         controller: "ai",
         approval: null,
@@ -263,10 +298,19 @@ export const useStore = create<Store>((set, get) => {
       for (const u of early.get(runId) ?? []) get().apply(runId, u);
       early.delete(runId);
     },
+    pickModel: (selection) => {
+      const run = get().run;
+      if (!run) return set({ selection });
+      put({ ...get().chats, [run.runId]: { ...run, selection } });
+    },
     openChat: (history) => {
       // A live chat keeps its in-memory state (approvals, tabs); only ended ones are rebuilt from history.
       const live = get().chats[history.runId];
-      const chat = live && !live.finished ? live : fromHistory(history);
+      // A model picked in this chat but not sent yet survives reopening it.
+      const chat =
+        live && !live.finished
+          ? live
+          : { ...fromHistory(history), ...(live?.selection ? { selection: live.selection } : {}) };
       set({ selectedCaseId: null });
       put({ ...get().chats, [history.runId]: chat }, history.runId);
     },

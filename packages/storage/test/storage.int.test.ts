@@ -128,6 +128,21 @@ describe("storage", () => {
     };
     const a = await make("A");
     const b = await make("B");
+    // Deleting one chat removes its events and keeps the project.
+    const extra = await repos.runs.create({
+      projectId: a.project.id,
+      environmentId: a.run.environmentId,
+      providerConfigId: "mock",
+      providerLabel: "Mock",
+      goal: "Hi",
+      scope: "standard",
+      effectiveEnvironmentKind: "local",
+    });
+    await repos.events.append(extra.id, "a", {});
+    await repos.runs.remove(extra.id);
+    expect(await repos.runs.get(extra.id)).toBeUndefined();
+    expect(await repos.events.list(extra.id)).toEqual([]);
+    expect(await repos.projects.get(a.project.id)).toBeDefined();
     expect(await repos.projects.remove(a.project.id)).toEqual([a.run.id]);
     expect(await repos.projects.get(a.project.id)).toBeUndefined();
     expect(await repos.runs.get(a.run.id)).toBeUndefined();

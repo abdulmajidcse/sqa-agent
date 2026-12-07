@@ -81,6 +81,8 @@ export interface ToolContext {
   fixtures: FixtureResolver;
   knowledge: KnowledgeRetriever;
   downloads: DownloadAnalyzer;
+  /** Whether this run captures screenshots; off, evidence tools record the page as text instead (faster). */
+  screenshots: boolean;
   /** Project-level visual baselines (created on first comparison, replaced only by the user). */
   baselines?: import("@sqa/evidence-service").VisualBaselines;
   human: HumanBridge;

@@ -85,6 +85,8 @@ export const testRuns = sqliteTable(
     actionMode: text("action_mode"),
     /** Agent setup: "single" (one agent) or "team" (planner, executor and reviewer); older runs have none. */
     agents: text("agents"),
+    /** Whether the run captures screenshots as evidence (off: a text record of the page instead); older runs did. */
+    screenshots: integer("screenshots", { mode: "boolean" }),
     state: text("state").notNull(),
     stepCount: integer("step_count").notNull().default(0),
     inputTokens: integer("input_tokens").notNull().default(0),

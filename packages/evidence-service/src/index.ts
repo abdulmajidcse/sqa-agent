@@ -20,6 +20,7 @@ export const EVIDENCE_TYPES = [
   "accessibility",
   "performance",
   "visual_diff",
+  "page_state",
 ] as const;
 export type EvidenceType = (typeof EVIDENCE_TYPES)[number];
 

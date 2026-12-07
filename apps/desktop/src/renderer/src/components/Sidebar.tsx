@@ -203,6 +203,8 @@ export function Sidebar({
 }) {
   const { projects, projectId, environments, set, chats, viewRunId } = useStore();
   const [runs, setRuns] = useState<RunRow[]>([]);
+  const [deleting, setDeleting] = useState<RunRow | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
   // Refresh history whenever a chat starts, continues or ends.
   const finished = Object.values(chats)
     .map((c) => `${c.runId}:${c.finished}`)
@@ -224,6 +226,23 @@ export function Sidebar({
   }, [projectId, set, finished]);
 
   const env = environments[0];
+
+  const removeChat = async () => {
+    if (!deleting) return;
+    setDeleteBusy(true);
+    try {
+      await call("runs:remove", { runId: deleting.id });
+      const { [deleting.id]: _gone, ...chats } = useStore.getState().chats;
+      useStore.setState({ chats });
+      if (viewRunId === deleting.id) set({ viewRunId: null });
+      setRuns((rs) => rs.filter((r) => r.id !== deleting.id));
+      setDeleting(null);
+    } catch (e) {
+      notifications.show({ title: "Could not delete the chat", message: errText(e), color: "red" });
+    } finally {
+      setDeleteBusy(false);
+    }
+  };
 
   return (
     <Stack gap={0} h="100%">
@@ -329,7 +348,7 @@ export function Sidebar({
         <Stack gap={2} px={6} pb={8}>
           {runs.length === 0 && (
             <Text size="xs" c="var(--app-text-3)" px={8}>
-              No runs yet.
+              No chats yet.
             </Text>
           )}
           {runs.map((r) => {
@@ -343,35 +362,74 @@ export function Sidebar({
                     ? "NOT_TESTED"
                     : "RUNNING";
             return (
-              <UnstyledButton
-                key={r.id}
-                data-testid="chat-item"
-                data-live={live.has(r.id) || undefined}
-                onClick={() => onOpenRun(r.id)}
-                style={{
-                  padding: "6px 8px",
-                  borderRadius: 8,
-                  background: r.id === viewRunId ? "var(--app-surface-2)" : undefined,
-                }}
-              >
-                <Group gap={8} wrap="nowrap" align="flex-start">
-                  <div style={{ paddingTop: 2 }}>
-                    <StatusIcon status={status} size={14} />
-                  </div>
-                  <div style={{ minWidth: 0 }}>
-                    <Text size="xs" fw={500} lineClamp={2} lh={1.35}>
-                      {r.goal}
-                    </Text>
-                    <Text size="xs" c="var(--app-text-3)">
-                      {relativeTime(r.startedAt)} · {r.state.toLowerCase()}
-                    </Text>
-                  </div>
-                </Group>
-              </UnstyledButton>
+              <div key={r.id} className="chat-row" style={{ position: "relative" }}>
+                <UnstyledButton
+                  data-testid="chat-item"
+                  data-live={live.has(r.id) || undefined}
+                  onClick={() => onOpenRun(r.id)}
+                  style={{
+                    width: "100%",
+                    padding: "6px 28px 6px 8px",
+                    borderRadius: 8,
+                    background: r.id === viewRunId ? "var(--app-surface-2)" : undefined,
+                  }}
+                >
+                  <Group gap={8} wrap="nowrap" align="flex-start">
+                    <div style={{ paddingTop: 2 }}>
+                      <StatusIcon status={status} size={14} />
+                    </div>
+                    <div style={{ minWidth: 0 }}>
+                      <Text size="xs" fw={500} lineClamp={2} lh={1.35}>
+                        {r.goal}
+                      </Text>
+                      <Text size="xs" c="var(--app-text-3)">
+                        {relativeTime(r.startedAt)} · {r.state.toLowerCase()}
+                      </Text>
+                    </div>
+                  </Group>
+                </UnstyledButton>
+                {!live.has(r.id) && (
+                  <Tooltip label="Delete chat">
+                    <ActionIcon
+                      className="chat-row-delete"
+                      size="sm"
+                      variant="subtle"
+                      color="gray"
+                      aria-label="Delete chat"
+                      data-testid="chat-delete"
+                      onClick={() => setDeleting(r)}
+                      style={{ position: "absolute", top: 6, right: 4 }}
+                    >
+                      <IconTrash size={13} />
+                    </ActionIcon>
+                  </Tooltip>
+                )}
+              </div>
             );
           })}
         </Stack>
       </ScrollArea>
+      <Modal
+        opened={!!deleting}
+        onClose={() => setDeleting(null)}
+        title={<Text fw={650}>Delete chat</Text>}
+        size={400}
+      >
+        <Stack gap="md">
+          <Text size="sm" lh={1.55} lineClamp={6}>
+            Delete <b>{deleting?.goal}</b>? Its messages, steps, evidence and reports are removed from this
+            computer. This can't be undone.
+          </Text>
+          <Group justify="flex-end" gap="xs">
+            <Button variant="default" onClick={() => setDeleting(null)}>
+              Keep chat
+            </Button>
+            <Button color="red" onClick={removeChat} loading={deleteBusy} data-testid="chat-delete-confirm">
+              Delete chat
+            </Button>
+          </Group>
+        </Stack>
+      </Modal>
     </Stack>
   );
 }

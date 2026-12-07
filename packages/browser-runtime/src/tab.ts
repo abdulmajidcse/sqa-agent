@@ -86,7 +86,15 @@ export interface TabOptions {
   /** Called on each paused request when a guard is installed. Production environments install one. */
   guard?: RequestGuard;
   defaultTimeoutMs?: number;
+  /**
+   * Draws the agent's cursor at a point and resolves once it has arrived, so the click or keystroke lands where the
+   * user sees the cursor. Omitted (tests, headless), actions don't wait.
+   */
+  presentPointer?: (p: PointerAction) => Promise<void>;
 }
+
+/** Longest an action waits for the cursor to arrive. */
+const POINTER_WAIT_MS = 400;
 
 interface Box {
   x: number;
@@ -127,12 +135,14 @@ export class BrowserTab {
   private readonly navListeners = new Set<(url: string) => void>();
   private readonly dialogListeners = new Set<(d: DialogEntry) => void>();
   private readonly pointerListeners = new Set<(p: PointerAction) => void>();
+  private readonly presentPointer?: (p: PointerAction) => Promise<void>;
 
   constructor(options: TabOptions) {
     this.id = options.id;
     this.cdp = options.transport;
     this.guard = options.guard;
     this.timeoutMs = options.defaultTimeoutMs ?? 10_000;
+    this.presentPointer = options.presentPointer;
     this.cdp.onEvent((method, params) => this.onEvent(method, params));
     this.cdp.onClose(() => {
       this.closed = true;
@@ -193,9 +203,12 @@ export class BrowserTab {
     return () => this.pointerListeners.delete(listener);
   }
 
-  private point(kind: PointerAction["kind"], box: Box) {
+  /** Announces where the agent acts and, when a cursor is drawn, waits (bounded) until it is there. */
+  private async point(kind: PointerAction["kind"], box: Box) {
     const p = { kind, x: box.x + box.width / 2, y: box.y + box.height / 2 };
     for (const l of this.pointerListeners) l(p);
+    if (this.presentPointer)
+      await Promise.race([this.presentPointer(p).catch(() => undefined), sleep(POINTER_WAIT_MS)]);
     return p;
   }
 
@@ -692,7 +705,7 @@ export class BrowserTab {
 
   async click(elementId: string, opts: { clickCount?: number; button?: "left" | "right" } = {}) {
     const box = await this.actionable(elementId, { visible: true, enabled: true, hitTest: true });
-    const { x, y } = this.point("click", box);
+    const { x, y } = await this.point("click", box);
     const button = opts.button ?? "left";
     await this.mouse("mouseMoved", x, y);
     for (let i = 1; i <= (opts.clickCount ?? 1); i++) {
@@ -705,7 +718,7 @@ export class BrowserTab {
 
   async hover(elementId: string) {
     const box = await this.actionable(elementId, { visible: true, hitTest: true });
-    const { x, y } = this.point("hover", box);
+    const { x, y } = await this.point("hover", box);
     await this.mouse("mouseMoved", x, y);
     await sleep(150);
     return { x, y };
@@ -724,7 +737,10 @@ export class BrowserTab {
         `element ${elementId} is a ${d.inputType} input and cannot be filled`,
         "invalid_argument",
       );
-    this.point("type", await this.actionable(elementId, { visible: true, enabled: true, editable: true }));
+    await this.point(
+      "type",
+      await this.actionable(elementId, { visible: true, enabled: true, editable: true }),
+    );
     await this.agent("focus", elementId);
     await this.agent("clearValue", elementId);
     if (text.length > 0) await this.cdp.send("Input.insertText", { text });
@@ -735,7 +751,7 @@ export class BrowserTab {
   }
 
   async select(elementId: string, values: string[]) {
-    this.point("click", await this.actionable(elementId, { visible: true, enabled: true }));
+    await this.point("click", await this.actionable(elementId, { visible: true, enabled: true }));
     const r = await this.agent<{ ok: boolean; reason?: string; selected?: string[]; options?: string[] }>(
       "selectOption",
       elementId,
@@ -771,7 +787,7 @@ export class BrowserTab {
       throw new ActionError((error as Error).message, "invalid_argument");
     }
     if (elementId) {
-      this.point("type", await this.actionable(elementId, { visible: true, enabled: true }));
+      await this.point("type", await this.actionable(elementId, { visible: true, enabled: true }));
       await this.agent("focus", elementId);
     }
     const { def, modifiers } = parsed;
@@ -794,7 +810,7 @@ export class BrowserTab {
     const y = metrics.cssLayoutViewport.clientHeight / 2;
     const deltaY =
       direction === "down" ? amount : direction === "up" ? -amount : direction === "bottom" ? 1e6 : -1e6;
-    this.point("scroll", { x, y, width: 0, height: 0 });
+    await this.point("scroll", { x, y, width: 0, height: 0 });
     await this.mouse("mouseWheel", x, y, { deltaX: 0, deltaY });
     await sleep(200);
   }

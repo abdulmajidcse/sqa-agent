@@ -531,3 +531,12 @@ pre {
   white-space: pre;
   max-height: 420px;
 }
+
+/* Sidebar chat rows: the delete button appears on hover or keyboard focus. */
+.chat-row .chat-row-delete {
+  opacity: 0;
+}
+.chat-row:hover .chat-row-delete,
+.chat-row .chat-row-delete:focus-visible {
+  opacity: 1;
+}

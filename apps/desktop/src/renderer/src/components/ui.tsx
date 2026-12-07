@@ -271,3 +271,18 @@ export const STATE_LABEL: Record<string, string> = {
   CANCELLED: "Cancelled",
   FAILED: "Failed",
 };
+
+/**
+ * The status line for a chat. A chat that has not opened a site or planned tests (a question, coding, research) is a
+ * conversation, so it gets plain labels instead of the testing phases ("Exploring the app", "Writing the report").
+ */
+export function stateLabel(run: { state: string; url: string; planVersion: number }): string {
+  const testing = run.planVersion > 0 || /^https?:/.test(run.url);
+  if (
+    !testing &&
+    !run.state.startsWith("WAITING") &&
+    !["COMPLETED", "CANCELLED", "FAILED"].includes(run.state)
+  )
+    return "Working";
+  return STATE_LABEL[run.state] ?? run.state;
+}

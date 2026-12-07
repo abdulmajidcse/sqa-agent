@@ -43,6 +43,13 @@
       "when": 1796630400000,
       "tag": "0005_langchain_providers",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1796627112518,
+      "tag": "0006_aspiring_marvel_zombies",
+      "breakpoints": true
     }
   ]
 }
