@@ -183,3 +183,89 @@ describe("coverage ledger", () => {
     expect(ledger.summary.discovered).toBe(4);
   });
 });
+
+describe("results the tool, not the product, caused", () => {
+  const facts = (passed: boolean) => ({
+    executedSteps: 2,
+    evidenceCount: 1,
+    assertions: [{ passed, method: "deterministic" as const }],
+  });
+
+  it.each([
+    "The toast had already disappeared when checked; the product works.",
+    "Product worked as expected but the run tool rejects a PASS.",
+    "Saved banner vanished before the check (timing issue)",
+  ])("rejects a FAIL whose actual says the product worked or blames the tool: %s", (actual) => {
+    const plan = new TestPlan();
+    const c = plan.createCase({
+      suiteId: plan.createSuite("S").id,
+      title: "Save",
+      objective: "o",
+      expected: "x",
+    });
+    const r = plan.resolve(
+      c.id,
+      { status: "FAIL", actual, failureClassification: "PRODUCT_DEFECT" },
+      facts(false),
+    );
+    expect(r.ok).toBe(false);
+    expect(!r.ok && r.violations.join(" ")).toMatch(/INCONCLUSIVE/);
+    expect(c.status).toBeNull();
+  });
+
+  it("still accepts a real product FAIL", () => {
+    const plan = new TestPlan();
+    const c = plan.createCase({
+      suiteId: plan.createSuite("S").id,
+      title: "Save",
+      objective: "o",
+      expected: "x",
+    });
+    const r = plan.resolve(
+      c.id,
+      { status: "FAIL", actual: "Saving returns a 500 error page", failureClassification: "PRODUCT_DEFECT" },
+      facts(false),
+    );
+    expect(r.ok).toBe(true);
+  });
+
+  it("a harness-only miss gives INCONCLUSIVE, which needs a toolIssue and is counted on its own", () => {
+    const plan = new TestPlan();
+    const c = plan.createCase({
+      suiteId: plan.createSuite("S").id,
+      title: "Save",
+      objective: "o",
+      expected: "x",
+    });
+    expect(plan.resolve(c.id, { status: "INCONCLUSIVE" }, facts(false)).ok).toBe(false);
+    const r = plan.resolve(
+      c.id,
+      { status: "INCONCLUSIVE", toolIssue: "the toast was gone before the check" },
+      facts(false),
+    );
+    expect(r.ok).toBe(true);
+    expect(c.statusReason).toBe("tool issue: the toast was gone before the check");
+    const t = reconcile([...plan.cases.values()]);
+    expect(t.ok).toBe(true);
+    expect(t.totals.INCONCLUSIVE).toBe(1);
+    expect(t.totals.FAIL).toBe(0);
+  });
+});
+
+describe("a dependency rule in the brief", () => {
+  it("BLOCKED blockedBy must be a dependency, and the reason names it", () => {
+    const plan = new TestPlan();
+    const s = plan.createSuite("S");
+    const a3 = plan.createCase({ suiteId: s.id, title: "A3 Pay", objective: "o", expected: "x" });
+    const b9 = plan.createCase({ suiteId: s.id, title: "B9 Refund", objective: "o", expected: "x" });
+    plan.resolve(a3.id, { status: "BLOCKED", blocker: "payment sandbox down" }, executed);
+    expect(plan.resolve(b9.id, { status: "BLOCKED", blocker: "A3", blockedBy: a3.id }, executed).ok).toBe(
+      false,
+    );
+    plan.addDependency(b9.id, a3.id);
+    expect(
+      plan.resolve(b9.id, { status: "BLOCKED", blocker: "A3 is blocked", blockedBy: a3.id }, executed).ok,
+    ).toBe(true);
+    expect(b9.statusReason).toBe(`blocked by A3 Pay (${a3.id}), which was BLOCKED`);
+  });
+});

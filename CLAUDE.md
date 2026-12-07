@@ -98,9 +98,11 @@ app:
 - `policy-engine` — environment classification (unknown ⇒ production) and allow / require-approval / deny decisions.
   A network-level guard that blocks unapproved mutating requests in production is planned as the core safety backstop.
 - `test-domain` — campaign/suite/case model and status rules (PASS needs evidence, FAIL needs expected vs actual,
-  BLOCKED needs a blocker, unrun dependents are NOT_TESTED, SKIPPED needs a policy/scope reason). Totals must reconcile.
+  BLOCKED needs a blocker, INCONCLUSIVE needs a `toolIssue` — the tool could not confirm the outcome, not a product
+  failure — unrun dependents are NOT_TESTED, SKIPPED needs a policy/scope reason). Totals must reconcile.
   A dependency only orders work: a case whose own steps and assertions pass may PASS even if its dependency failed,
-  with the dependency noted in its reason.
+  with the dependency noted in its reason. BLOCKED `blockedBy` must name a dependency and is cited in the report.
+  A FAIL whose actual says the product worked, or blames timing or the tool (`failContradiction`), is rejected.
 - `browser-runtime`, `evidence-service`, `report-engine` (HTML/JSON/JUnit), `storage` (Drizzle schema + migrations),
   `fixture-manager`, `file-analysis`, `knowledge-service`.
 
@@ -139,9 +141,14 @@ requests outside an approved action window, a sign-in window, or a user takeover
 never for `full` / `autonomous`, and for `auto` only on production-like targets.
 
 Projects are only a name (`ProjectDialog`). Chats and browsing need no project: they use the hidden built-in project `prj_default` ("No project"; `DEFAULT_PROJECT_ID` in storage, `NO_PROJECT_ID` in `src/shared/channels.ts`), created by `init`, left out of `projects:list` and never deletable. Deleting a project deletes its chats; `projects:remove` returns their ids so the renderer drops them. A single stopped chat is deleted from the sidebar (`runs:remove` → `AppService.deleteRun`; a running one must be stopped first). `runs:start` without `environmentId` resolves the target
-(`AppService.resolveEnvironment`): the first http(s) URL in the message, else the page open in the project's user
-browser, else the project's existing environment, else the start fails asking for an address. The project keeps one
-environment, re-pointed when the host changes (kind from `classifyUrl`, only that host allowed). Sign-in details come
+(`AppService.resolveEnvironment`): the first http(s) URL in the message or its attached text files, else the page open
+in the project's user browser, else the project's existing environment, else the start fails asking for an address.
+Every host those texts name is allowed (`briefTarget` in policy-engine), and the kind is the most production-like of
+them (`strictestKind`). The project keeps one environment, re-pointed for a new brief by merging its hosts (`repoint`;
+never widened to `*`). Hosts the agent meets while browsing are never added automatically: opening one asks the user
+(`allow_host` user input, in every mode); allowed, it joins the run's list (runtime and `ElectronBrowserHost` via
+`onHostAllowed`), refused, the cases that need it are BLOCKED, not SKIPPED. Before planning, a fresh run opens each
+named site once (`preflight`) and asks the user right away when one does not load. Sign-in details come
 from the agent asking with kind `credentials` (`CredentialsForm.tsx` → `control:credentials`): they become run-only
 secrets `username` / `password` in the runtime's redactor and `chatSecrets`, never stored.
 
@@ -182,11 +189,19 @@ results and finish) instead of a hard stop. To keep tokens low, an action's obse
 (`compaction.ts`, checkpointed with `reset`); tool calls time out after `toolTimeoutMs`. The summary always carries a
 coverage note, and a follow-up reopens cases that never ran (`TestPlan.reopenNeverRan`).
 
+Checks and short-lived UI: text and element assertions poll for `waitMs` (default 3000, max 15000) before failing.
+The page agent reports toasts and status/alert/live regions through an isolated-world-only binding as they appear
+(`BrowserTab.transientMessages`); `message_appeared_since {text, since}` checks that log, so a message gone before the
+check (or before a navigation) still counts.
+
 Reports: HTML/JSON/JUnit are written at run end; PDF (HTML printed by a hidden sandboxed window, JS off), Word
 (`docx`) and Markdown are rendered on demand by `reports:export` from the same `ReportModel` (`reportInput` →
 `buildReportModel`). The readable formats (HTML, PDF, Word, Markdown) render `readableReport` (`report-engine/src/view.ts`):
 a title for what was tested (`report_title` from `test_finish` / `control_complete`, else suites + site; never the
-user's request), totals, problems, then each test's expected / what happened / status. They carry no model, tokens,
+user's request), totals, then (when the brief listed ids, recorded as a `brief_checklist` event) an `ID / Check / Result
+/ Notes` table with tests in brief order, "Problems found" (product FAILs only), Tool issues (INCONCLUSIVE), Blocked,
+then each test's expected / what happened / status. When the brief asks for the report at a `.md` path, the run writes
+the Markdown export there if it is inside the workspace (`insideWorkspace`), else says why not (`report_copy` event). They carry no model, tokens,
 steps, ids, hashes, screenshots, local paths or the agent's chat summary (`readable()` strips those from agent text);
 the JSON report keeps the full record. Keep the section lists of `render.ts`, `markdown.ts` and `docx.ts` in step. Settings offers only Anthropic, OpenAI, OpenRouter and OmniRoute (`PROVIDER_PRESETS`; OmniRoute is the OpenAI-compatible gateway, default `http://localhost:20128/v1`, models from its `/models`; the IPC's inline `PROVIDER_TYPES` is checked against the gateway's in `ipc-handlers.ts`); each saved provider has a required default model. The composer's model menu (`ModelMenu.tsx`) picks provider + model for the next run (`runs:start` `model` overrides the saved one for that run only). Model lists come from `model-gateway/src/models.ts`; Anthropic-type providers always offer the fixed Claude Code list (Opus 5.5, Fable 5.2, Sonnet 5.5, Haiku 5.5) without asking the gateway, which lists every model it routes; when a provider can't list, `suggestedModels` gives real ids per provider.
 

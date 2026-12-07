@@ -56,7 +56,8 @@ export const PROVIDER_PRESETS: {
     label: "OmniRoute",
     type: "omniroute",
     baseUrl: "http://localhost:20128/v1",
-    model: "anthropic/claude-opus-5.5",
+    // OmniRoute's own routing picks the model; the user can name one instead.
+    model: "auto",
     note: "Your OmniRoute gateway (OpenAI-compatible)",
   },
 ];

@@ -160,6 +160,13 @@ export interface RunOptions {
   human: HumanInterface;
   budgets?: Partial<Budgets>;
   onUpdate?: (u: RunUpdate) => void;
+  /**
+   * Called when the user allows another host during the run, so the browser host's navigation filter admits it too
+   * (the runtime's own list already includes it).
+   */
+  onHostAllowed?: (host: string) => void;
+  /** The sites the user's brief names, opened once before planning (`preflight`) to find unreachable ones early. */
+  preflightUrls?: string[];
   /** Called after tests have been closed, to write reports. Returns report paths. */
   generateReport(runId: string): Promise<{ format: string; path: string }[]>;
   /**
@@ -289,6 +296,8 @@ export class AgentRuntime {
   private team: { role: TeamRole; router: ReturnType<typeof createTeamRouter> } | undefined;
   /** Tool names offered this run, for the team's run state. */
   private offeredNames: string[] = [];
+  /** Hosts the user refused for this run when asked: browsing there is denied without asking again. */
+  private readonly refusedHosts = new Set<string>();
 
   constructor(private readonly o: RunOptions) {
     this.budgets = { ...DEFAULT_BUDGETS, ...o.budgets };
@@ -367,6 +376,12 @@ export class AgentRuntime {
         secretRef: ref,
       });
       return { delivered: "code" };
+    }
+    if (request && resolve && request.kind === "allow_host") {
+      // "no", "don't", "deny" refuse the host; anything else allows it.
+      const refused = /^\s*(no|nope|don'?t|do not|deny|refuse|block|stop)\b/i.test(text);
+      resolve({ completed: !refused, note: `The user answered in the chat: ${this.o.redactor.text(text)}` });
+      return { delivered: "answer" };
     }
     if (request && resolve) {
       if (attachments.length) queue(`${MID_RUN_PREFIX}\n\n(files attached to the answer below)`);
@@ -604,6 +619,9 @@ export class AgentRuntime {
     this.ctx = this.buildContext();
     this.checklist = this.briefChecklist();
     try {
+      // The brief's ids in order, so the report follows the brief (A1, A2, …, B1) rather than the order cases were made.
+      const ids = this.checklist.flatMap((i) => (i.id ? [i.id] : []));
+      if (ids.length && !this.o.restore) await this.event("brief_checklist", { ids });
       await this.installNetworkGuard();
       const fixtures = await this.o.fixtures.list();
       this.fixtureSummaries = fixtures.map((f) => ({
@@ -697,6 +715,7 @@ export class AgentRuntime {
             content: `Upload fixtures available: ${fixtures.map((f) => `${f.id} (${f.name}, ${f.mimeType}: ${f.purpose})`).join("; ")}`,
           });
         this.machine.to("DISCOVERING");
+        await this.preflight();
       }
       await this.loopUntilDone();
     } catch (error) {
@@ -1329,11 +1348,12 @@ export class AgentRuntime {
     if (
       (tool.name === "browser_open" || tool.name === "browser_new_tab") &&
       typeof args.url === "string" &&
-      !hostAllowed(safeHost(args.url), this.o.environment.allowedDomains)
+      !hostAllowed(safeHost(args.url), this.o.environment.allowedDomains) &&
+      !(await this.askToAllowHost(safeHost(args.url)))
     )
       policy = {
         decision: "deny",
-        reason: `${safeHost(args.url)} is not in the environment's allowed domains`,
+        reason: `${safeHost(args.url)} is not in this run's allowed domains and the user did not allow it`,
         rule: "domain.not_allowed",
       };
     if (
@@ -1415,7 +1435,10 @@ export class AgentRuntime {
         callId: call.id,
         name: call.name,
         ok: false,
-        error: `denied by policy (${policy.rule}): ${policy.reason}. Do not retry; record affected cases as SKIPPED with skipBasis "policy".`,
+        error:
+          policy.rule === "domain.not_allowed"
+            ? `denied by policy (${policy.rule}): ${policy.reason}. Do not retry; record the cases that need this host as BLOCKED, naming the host as the blocker.`
+            : `denied by policy (${policy.rule}): ${policy.reason}. Do not retry; record affected cases as SKIPPED with skipBasis "policy".`,
       };
     }
 
@@ -1619,6 +1642,73 @@ export class AgentRuntime {
     return decision;
   }
 
+  /**
+   * A page the agent wants is on a host outside the run's list. The user decides once per host: allowed, it joins the
+   * list for this run (runtime and browser host); refused, the agent records the cases that need it as BLOCKED. This
+   * asks in every mode, Auto included: the domain list is the user's, and only the user widens it.
+   */
+  private async askToAllowHost(host: string): Promise<boolean> {
+    if (!host || this.refusedHosts.has(host) || this.o.environment.allowedDomains.includes("*")) return false;
+    const answer = await this.askUser(
+      "allow_host",
+      `The agent wants to open ${host}, which is not one of the sites this run may visit (${this.o.environment.allowedDomains.join(", ")}). Allow ${host} for this run?`,
+    );
+    if (!answer.completed) {
+      this.refusedHosts.add(host);
+      await this.event("host_refused", { host });
+      return false;
+    }
+    this.allowHost(host);
+    return true;
+  }
+
+  private allowHost(host: string) {
+    const list = this.o.environment.allowedDomains;
+    if (!list.includes(host)) list.push(host);
+    this.o.onHostAllowed?.(host);
+    void this.event("host_allowed", { host });
+  }
+
+  /**
+   * Before planning, each site the brief names is opened once. One that does not load is raised with the user right
+   * away, instead of a run that skips everything on it; the outcome reaches the model as a note.
+   */
+  private async preflight() {
+    if (this.o.environment.baseUrl === "about:blank" || !this.o.preflightUrls?.length) return;
+    const tab = this.o.browser.active;
+    const results: { url: string; ok: boolean; error?: string }[] = [];
+    for (const url of this.o.preflightUrls) {
+      try {
+        await tab.navigate(url);
+        results.push({ url, ok: true });
+      } catch (error) {
+        results.push({ url, ok: false, error: (error as Error).message });
+      }
+    }
+    await this.event("preflight", { results });
+    const down = results.filter((r) => !r.ok);
+    let note = `Before you started, the app opened each site the brief names: ${results.map((r) => `${safeHost(r.url)} ${r.ok ? "loaded" : `did not load (${r.error})`}`).join("; ")}.`;
+    if (down.length) {
+      const answer = await this.askUser(
+        "question",
+        `${down.map((d) => safeHost(d.url)).join(", ")} did not load (${down[0]!.error}). Start the site and press Return control to check again, or press Could not complete to test the rest.`,
+      );
+      if (answer.completed) {
+        const again: string[] = [];
+        for (const d of down)
+          again.push(
+            await tab
+              .navigate(d.url)
+              .then(() => `${safeHost(d.url)} now loads`)
+              .catch((e: Error) => `${safeHost(d.url)} still does not load (${e.message})`),
+          );
+        note += ` After the user's check: ${again.join("; ")}.`;
+      }
+      note += " Record cases on a site that does not load as BLOCKED with the reason, not SKIPPED.";
+    }
+    this.messages.push({ role: "user", content: note });
+  }
+
   private async askUser(kind: string, prompt: string): Promise<UserInputAnswer> {
     const request: UserInputRequest = { id: newId("ui"), kind, prompt: this.o.redactor.text(prompt) };
     const previous = this.machine.state;
@@ -1665,7 +1755,7 @@ export class AgentRuntime {
   private coverageNote(closed: { title: string }[]): string {
     const t = totals(this.plan.cases.values());
     if (!t.total) return "";
-    const counts = (["PASS", "FAIL", "BLOCKED", "SKIPPED", "NOT_TESTED"] as const)
+    const counts = (["PASS", "FAIL", "BLOCKED", "INCONCLUSIVE", "SKIPPED", "NOT_TESTED"] as const)
       .filter((k) => t[k])
       .map((k) => `${t[k]} ${k === "NOT_TESTED" ? "not tested" : k.toLowerCase()}`)
       .join(", ");
@@ -1715,6 +1805,16 @@ export class AgentRuntime {
     try {
       const files = await this.o.generateReport(this.o.runId);
       await this.event("report_generated", { files: files.map((f) => f.format) });
+      // The brief asked for the report at a path: say whether it is there.
+      const copy = (await this.o.repos.events.byType(this.o.runId, "report_copy")).at(-1)?.payload as
+        | { path: string; written: boolean; error?: string }
+        | undefined;
+      if (copy)
+        this.say(
+          copy.written
+            ? `Saved the report (Markdown) to ${copy.path}, as the brief asked.`
+            : `The brief asked for the report at ${copy.path}, but it was not saved there: ${copy.error ?? "not allowed"}. Export it from the report card instead.`,
+        );
     } catch (error) {
       this.o.log.error("report generation failed", { runId: this.o.runId, error: (error as Error).message });
       await this.event("report_failed", { error: (error as Error).message });

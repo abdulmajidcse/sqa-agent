@@ -102,12 +102,21 @@ export const cssVariablesResolver: CSSVariablesResolver = () => ({
   },
 });
 
-export type Tone = "pass" | "fail" | "blocked" | "skipped" | "not_tested" | "running" | "planned";
+export type Tone =
+  | "pass"
+  | "fail"
+  | "blocked"
+  | "inconclusive"
+  | "skipped"
+  | "not_tested"
+  | "running"
+  | "planned";
 
 export const STATUS_META: Record<string, { color: string; label: string; tone: Tone }> = {
   PASS: { color: "teal", label: "Passed", tone: "pass" },
   FAIL: { color: "red", label: "Failed", tone: "fail" },
   BLOCKED: { color: "orange", label: "Blocked", tone: "blocked" },
+  INCONCLUSIVE: { color: "yellow", label: "Inconclusive", tone: "inconclusive" },
   SKIPPED: { color: "violet", label: "Skipped", tone: "skipped" },
   NOT_TESTED: { color: "gray", label: "Not tested", tone: "not_tested" },
   RUNNING: { color: "indigo", label: "Running", tone: "running" },

@@ -969,6 +969,103 @@ function qualityScenario(): { key: string; step: Step }[] {
   ];
 }
 
+/** Addresses the goal names, in order. */
+function goalUrls(goal: string): string[] {
+  return [
+    ...new Set([...goal.matchAll(/https?:\/\/[^\s<>"'`)\]]+/gi)].map((m) => m[0].replace(/[.,;:!?*]+$/, ""))),
+  ];
+}
+
+/**
+ * A goal that names several sites: one case per site, each opened and checked from what its page shows (it loads,
+ * and its first heading is there). Generic like the rest of the mock: only the goal's addresses and observations.
+ */
+function sitesScenario(urls: string[]): { key: string; step: Step }[] {
+  const host = (u: string) => new URL(u).host;
+  const kase = (s: Replay, i: number) => s.created.get(`mk-case-site${i}`);
+  return [
+    {
+      key: "plan",
+      step: () => [
+        call("mk-suite-sites", "test_create_suite", { title: "Sites in the brief" }, "Group the sites"),
+      ],
+    },
+    {
+      key: "cases",
+      step: (s) =>
+        urls.map((u, i) =>
+          call(
+            `mk-case-site${i}`,
+            "test_create_case",
+            {
+              suiteId: s.created.get("mk-suite-sites"),
+              title: `Site ${host(u)} loads`,
+              objective: `Open ${u}`,
+              expected: "The page loads and shows its heading",
+            },
+            "One case per site",
+          ),
+        ),
+    },
+    ...urls.flatMap((u, i) => [
+      {
+        key: `site${i}-run`,
+        step: (s: Replay) =>
+          kase(s, i)
+            ? [
+                call(
+                  `mk-site${i}-start`,
+                  "test_update_case",
+                  { caseId: kase(s, i)!, state: "running" },
+                  "Start",
+                ),
+                call(`mk-site${i}-open`, "browser_open", { url: u }, "Open the site"),
+              ]
+            : null,
+      },
+      {
+        key: `site${i}-result`,
+        step: (s: Replay) => {
+          const id = kase(s, i);
+          const opened = s.results.get(`mk-site${i}-open`);
+          if (!id || !opened) return null;
+          if (!opened.ok)
+            return [
+              call(
+                `mk-site${i}-result`,
+                "test_record_result",
+                { caseId: id, status: "BLOCKED", blocker: opened.error ?? "the site did not open" },
+                "Could not open",
+              ),
+            ];
+          const obs = obsAfter(s, `mk-site${i}-open`);
+          const heading = obs?.headings[0];
+          return [
+            call(`mk-site${i}-ev`, "evidence_capture", { title: `Site ${host(u)}` }, "Evidence"),
+            call(
+              `mk-site${i}-assert`,
+              "test_record_assertion",
+              {
+                caseId: id,
+                description: "The page shows its heading",
+                check: heading
+                  ? { type: "text_present", text: heading }
+                  : { type: "url_contains", value: host(u) },
+              },
+              "Deterministic check",
+            ),
+            call(`mk-site${i}-result`, "test_record_result", { caseId: id, status: "PASS" }, "Loaded"),
+          ];
+        },
+      },
+    ]),
+    {
+      key: "finish",
+      step: () => [call("mk-finish", "test_finish", { summary: `Checked ${urls.length} sites.` }, "Done")],
+    },
+  ];
+}
+
 function exploreScenario(goal: string): { key: string; step: Step }[] {
   const kw = goalKeywords(goal);
   const matches = (text: string) => kw.some((k) => norm(text).includes(k));
@@ -2049,11 +2146,14 @@ function decideNext(request: AgentRequest): AgentResponse {
     return r ?? { type: "completion", summary: "done" };
   }
   const goal = request.context.goal;
+  const sites = goalUrls(goal);
   const scenario = /\b(log ?in|sign ?in|login|authentication)\b/i.test(goal)
     ? loginScenario()
-    : /\b(accessib\w*|a11y|wcag|visual|performance)\b/i.test(goal)
-      ? qualityScenario()
-      : exploreScenario(goal);
+    : sites.length > 1
+      ? sitesScenario(sites)
+      : /\b(accessib\w*|a11y|wcag|visual|performance)\b/i.test(goal)
+        ? qualityScenario()
+        : exploreScenario(goal);
   // A finish/complete call means the scenario ended early.
   if (s.results.has("mk-complete")) return { type: "completion", summary: "done" };
   for (const id of ["mk-finish-nologin", "mk-finish-nonav"])

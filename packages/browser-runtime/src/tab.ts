@@ -69,6 +69,19 @@ export interface DialogEntry {
 
 /** CDP binding the print stub reports through; the page could call it too, which only records a print attempt. */
 const PRINT_BINDING = "__sqaPrintRequested";
+/** Binding in the isolated world only: the page agent reports short-lived messages through it. */
+const TRANSIENT_BINDING = "__sqaTransient";
+const TRANSIENT_LIMIT = 200;
+
+/** A short-lived message (toast, status or alert region) as it appeared, kept after it is gone. */
+export interface TransientMessage {
+  at: string;
+  /** The tab's event sequence when it appeared, comparable with `eventSeq`. */
+  seq: number;
+  text: string;
+  role: string;
+  url: string;
+}
 /**
  * `window.print()` opens the operating system's print dialog, which no CDP command can close: every action would hang
  * behind it. The app replaces it in every frame before page scripts run; the attempt is recorded as a dialog.
@@ -124,6 +137,10 @@ export class BrowserTab {
   private lastObservedSeq = 0;
   readonly console: ConsoleEntry[] = [];
   readonly pageErrors: ConsoleEntry[] = [];
+  /** Event sequence of the latest click, hover, typing, scroll or navigation: "since the last action". */
+  lastActionSeq = 0;
+  /** Short-lived messages seen on this tab, oldest first (bounded). */
+  readonly transientMessages: TransientMessage[] = [];
   readonly network: NetworkEntry[] = [];
   private readonly networkById = new Map<string, NetworkEntry>();
   readonly dialogs: DialogEntry[] = [];
@@ -157,6 +174,10 @@ export class BrowserTab {
       this.cdp.send("Log.enable"),
       this.cdp.send("DOM.enable"),
     ]);
+    // Before the page agent, so every isolated world it runs in has the binding.
+    await this.cdp
+      .send("Runtime.addBinding", { name: TRANSIENT_BINDING, executionContextName: ISOLATED_WORLD })
+      .catch(() => undefined);
     await this.cdp.send("Page.addScriptToEvaluateOnNewDocument", {
       source: PAGE_AGENT_SOURCE,
       worldName: ISOLATED_WORLD,
@@ -205,6 +226,7 @@ export class BrowserTab {
 
   /** Announces where the agent acts and, when a cursor is drawn, waits (bounded) until it is there. */
   private async point(kind: PointerAction["kind"], box: Box) {
+    this.lastActionSeq = this.nextSeq();
     const p = { kind, x: box.x + box.width / 2, y: box.y + box.height / 2 };
     for (const l of this.pointerListeners) l(p);
     if (this.presentPointer)
@@ -419,6 +441,10 @@ export class BrowserTab {
       }
       case "Runtime.bindingCalled": {
         const e = p as { name: string; payload: string };
+        if (e.name === TRANSIENT_BINDING) {
+          this.recordTransient(e.payload, now);
+          break;
+        }
         if (e.name !== PRINT_BINDING) break;
         this.pushDialog({
           at: now,
@@ -435,6 +461,38 @@ export class BrowserTab {
         else this.pendingFileChooser = e;
         break;
       }
+    }
+  }
+
+  private recordTransient(payload: string, at: string) {
+    try {
+      const m = JSON.parse(payload) as { text?: unknown; role?: unknown };
+      if (typeof m.text !== "string" || !m.text) return;
+      this.transientMessages.push({
+        at,
+        seq: this.nextSeq(),
+        text: m.text.slice(0, 300),
+        role: typeof m.role === "string" ? m.role.slice(0, 40) : "",
+        url: this.url,
+      });
+      if (this.transientMessages.length > TRANSIENT_LIMIT)
+        this.transientMessages.splice(0, this.transientMessages.length - TRANSIENT_LIMIT);
+    } catch {}
+  }
+
+  /** Whether a short-lived message containing `text` (case-insensitive) appeared after event sequence `sinceSeq`. */
+  messageAppeared(text: string, sinceSeq = 0): TransientMessage | undefined {
+    const needle = text.replace(/\s+/g, " ").trim().toLowerCase();
+    return this.transientMessages.find((m) => m.seq > sinceSeq && m.text.toLowerCase().includes(needle));
+  }
+
+  /** Polls `check` until it holds or `timeoutMs` passes; true when it held. */
+  async waitUntil(check: () => Promise<boolean>, timeoutMs: number, intervalMs = 150): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      if (await check().catch(() => false)) return true;
+      if (Date.now() >= deadline) return false;
+      await sleep(intervalMs);
     }
   }
 
@@ -508,6 +566,7 @@ export class BrowserTab {
   // ---------- navigation and waiting ----------
 
   async navigate(url: string): Promise<void> {
+    this.lastActionSeq = this.nextSeq();
     const loaded = this.waitForLoad();
     const r = await this.cdp.send<{ errorText?: string }>("Page.navigate", { url });
     if (r.errorText) throw new ActionError(`navigation failed: ${r.errorText}`, "navigation_failed");
@@ -564,12 +623,7 @@ export class BrowserTab {
   }
 
   async waitForText(text: string, timeoutMs = this.timeoutMs): Promise<boolean> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (await this.agent<boolean>("textPresent", text).catch(() => false)) return true;
-      await sleep(150);
-    }
-    return false;
+    return this.waitUntil(() => this.agent<boolean>("textPresent", text), timeoutMs);
   }
 
   async waitForUrl(substring: string, timeoutMs = this.timeoutMs): Promise<boolean> {
@@ -789,7 +843,7 @@ export class BrowserTab {
     if (elementId) {
       await this.point("type", await this.actionable(elementId, { visible: true, enabled: true }));
       await this.agent("focus", elementId);
-    }
+    } else this.lastActionSeq = this.nextSeq();
     const { def, modifiers } = parsed;
     const base = { key: def.key, code: def.code, windowsVirtualKeyCode: def.keyCode, modifiers };
     await this.cdp.send("Input.dispatchKeyEvent", {

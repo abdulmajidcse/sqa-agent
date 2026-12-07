@@ -1,3 +1,16 @@
+## What's new in 0.2.2
+
+- **Every site your brief names is allowed**, from the message or attached files. Each one is opened once before
+  planning. When the agent meets another site, you are asked whether to allow it for this run; if you refuse, those
+  tests are marked Blocked instead of Skipped.
+- **Short-lived messages are caught**: checks wait a few seconds before failing, and toasts that have already gone
+  still count.
+- **New Inconclusive result** for checks the tool could not confirm, kept apart from real product failures.
+- **Reports follow your brief's ids** with an ID / Check / Result / Notes table, separate Problems found, Tool issues
+  and Blocked sections, and blocked dependencies cited. When the brief names a `.md` path in your workspace, the
+  report is saved there too.
+- OmniRoute now defaults to the `auto` model.
+
 ## What's new in 0.2.1
 
 - **One agent / QA team is chosen per chat**, like the model: a pick in a chat changes only that chat, and new chats

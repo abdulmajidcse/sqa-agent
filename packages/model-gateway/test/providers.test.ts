@@ -224,6 +224,13 @@ describe("model listing for the picker", () => {
     expect(suggestedModels("openai", "http://127.0.0.1:8000/v1")).toEqual([]);
   });
 
+  it("defaults OmniRoute to auto and suggests it when the gateway can't list", async () => {
+    expect(PROVIDER_PRESETS.find((p) => p.type === "omniroute")?.model).toBe("auto");
+    const listing = await listModels("omniroute", "http://127.0.0.1:9/v1", undefined, 2_000);
+    expect(listing.source).toBe("suggested");
+    expect(listing.models.map((m) => m.id)).toEqual(["auto"]);
+  });
+
   it("offers Anthropic, OpenAI, OpenRouter and OmniRoute by name only, never the mock", () => {
     expect(PROVIDER_PRESETS.map((p) => p.label)).toEqual(["Anthropic", "OpenAI", "OpenRouter", "OmniRoute"]);
     expect(JSON.stringify(PROVIDER_PRESETS)).not.toMatch(/langchain/i);

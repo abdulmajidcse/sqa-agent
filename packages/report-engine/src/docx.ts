@@ -17,6 +17,7 @@ const STATUS_COLOR: Record<string, string> = {
   PASS: "067647",
   FAIL: "B42318",
   BLOCKED: "B54708",
+  INCONCLUSIVE: "A15C07",
   NOT_TESTED: "475467",
   SKIPPED: "6941C6",
   UNRESOLVED: "B42318",
@@ -65,6 +66,7 @@ export async function renderDocx(model: ReportModel): Promise<Buffer> {
     heading("Summary", HeadingLevel.HEADING_2),
     p(r.completeness, { bold: true, color: r.complete ? "067647" : "B42318" }),
   );
+  if (r.savedCopy) children.push(p(r.savedCopy, { color: "667085" }));
   const cell = (text: string, header = false) =>
     new TableCell({
       children: [new Paragraph({ children: [new TextRun({ text: clean(text), bold: header, size: 18 })] })],
@@ -83,19 +85,39 @@ export async function renderDocx(model: ReportModel): Promise<Buffer> {
     }),
     new Paragraph(""),
   );
-  const problems = r.groups
-    .flatMap((g) => g.tests)
-    .filter((t) => t.status === "FAIL" || t.status === "BLOCKED");
-  if (problems.length) {
-    children.push(heading("Problems found", HeadingLevel.HEADING_2));
-    for (const t of problems)
+  if (r.index.length) {
+    children.push(
+      heading("Checklist", HeadingLevel.HEADING_2),
+      new Table({
+        width: { size: 100, type: WidthType.PERCENTAGE },
+        rows: [
+          new TableRow({
+            tableHeader: true,
+            children: ["ID", "Check", "Result", "Notes"].map((h) => cell(h, true)),
+          }),
+          ...r.index.map(
+            (row) =>
+              new TableRow({ children: [cell(row.id), cell(row.check), cell(row.label), cell(row.notes)] }),
+          ),
+        ],
+      }),
+      new Paragraph(""),
+    );
+  }
+  const list = (title: string, tests: ReadableTest[]) => {
+    if (!tests.length) return;
+    children.push(heading(title, HeadingLevel.HEADING_2));
+    for (const t of tests)
       children.push(
         bullet([
           new TextRun({ text: `${t.label}: `, bold: true, color: STATUS_COLOR[t.status] ?? "475467" }),
           new TextRun(clean(t.title)),
         ]),
       );
-  }
+  };
+  list("Problems found", r.problems);
+  list("Tool issues", r.toolIssues);
+  list("Blocked", r.blocked);
   children.push(heading("Test results", HeadingLevel.HEADING_2));
   if (!r.groups.length) children.push(p("No tests were recorded.", { italics: true, color: "667085" }));
   for (const g of r.groups) {

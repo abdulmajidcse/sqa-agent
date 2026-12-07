@@ -328,11 +328,14 @@ export function BrowserPane({ obscured }: { obscured: boolean }) {
                 call("control:return", {
                   runId: run.runId,
                   completed: false,
-                  note: "user could not complete the step",
+                  note:
+                    run.userInput?.kind === "allow_host"
+                      ? "the user did not allow this site"
+                      : "user could not complete the step",
                 })
               }
             >
-              Could not complete
+              {run.userInput?.kind === "allow_host" ? "Don't allow" : "Could not complete"}
             </Button>
             <Button
               size="xs"
@@ -340,7 +343,7 @@ export function BrowserPane({ obscured }: { obscured: boolean }) {
               leftSection={<IconArrowBackUp size={14} />}
               onClick={() => call("control:return", { runId: run.runId, completed: true })}
             >
-              Return control
+              {run.userInput?.kind === "allow_host" ? "Allow for this run" : "Return control"}
             </Button>
           </Group>
         </div>

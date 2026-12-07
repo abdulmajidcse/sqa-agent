@@ -15,9 +15,23 @@ export interface ReadableReport {
   counts: { label: string; status: string; count: number }[];
   total: number;
   groups: { title: string; tests: ReadableTest[] }[];
+  /**
+   * When the brief listed ids (A1, A2, …): one row per test in brief order, for the table at the top. Empty otherwise.
+   */
+  index: { id: string; check: string; label: string; status: string; notes: string }[];
+  /** Real product failures only. */
+  problems: ReadableTest[];
+  /** Tests the tool could not confirm (INCONCLUSIVE): not product failures. */
+  toolIssues: ReadableTest[];
+  /** Tests that could not run because of the environment, access or a blocked dependency. */
+  blocked: ReadableTest[];
+  /** Where the brief asked the report to be saved: written there, or why not. */
+  savedCopy: string | null;
 }
 
 export interface ReadableTest {
+  /** The brief's id for this test (A1, B12), when the brief listed ids. */
+  briefId: string | null;
   title: string;
   status: string;
   /** PASS, FAIL, … as shown: "Pass", "Fail", "Blocked", "Not tested", "Skipped". */
@@ -32,12 +46,13 @@ export const STATUS_LABEL: Record<string, string> = {
   PASS: "Pass",
   FAIL: "Fail",
   BLOCKED: "Blocked",
+  INCONCLUSIVE: "Inconclusive",
   NOT_TESTED: "Not tested",
   SKIPPED: "Skipped",
   UNRESOLVED: "No result",
 };
 
-const ORDER = ["FAIL", "BLOCKED", "PASS", "NOT_TESTED", "SKIPPED", "UNRESOLVED"];
+const ORDER = ["FAIL", "BLOCKED", "INCONCLUSIVE", "PASS", "NOT_TESTED", "SKIPPED", "UNRESOLVED"];
 
 const ID_PREFIXES =
   "appr|as|att|bp|case|disc|ds|env|ev|eval|file|fx|kd|ks|mem|print|prj|prov|rep|req|run|step|stg|suite|ui|wn|wt";
@@ -108,6 +123,11 @@ function rawHappened(c: ReportCase): string {
       return readable(c.actual) || "Did not work as expected.";
     case "BLOCKED":
       return readable(c.actual) || `Could not be completed: ${readable(c.blocker) || "blocked"}`;
+    case "INCONCLUSIVE":
+      return (
+        readable(c.actual) ||
+        `Not confirmed: ${readable(c.statusReason?.replace(/^tool issue:\s*/, "")) || "the check could not be made"}`
+      );
     case "NOT_TESTED":
       return whyNotRun(c);
     case "SKIPPED":
@@ -120,7 +140,17 @@ function rawHappened(c: ReportCase): string {
 function note(c: ReportCase, shown: string): string | null {
   const parts: string[] = [];
   if (c.status === "BLOCKED" && c.actual && c.blocker) parts.push(`Blocked by: ${readable(c.blocker)}`);
-  const reason = readable(c.statusReason?.replace(/verified on its own; dependency .*$/, ""));
+  // "blocked by <title> (case_…), which was BLOCKED": the brief's id of that case stays in the title.
+  const blockedBy = /blocked by (.+?) \((?:case_[0-9a-f]+)\), which was (\w+)/.exec(c.statusReason ?? "");
+  if (blockedBy)
+    parts.push(
+      `Depends on ${readable(blockedBy[1])}, which was ${(STATUS_LABEL[blockedBy[2]!] ?? blockedBy[2]!).toLowerCase()}`,
+    );
+  const reason = readable(
+    c.statusReason
+      ?.replace(/verified on its own; dependency .*$/, "")
+      .replace(/;?\s*blocked by .+? \((?:case_[0-9a-f]+)\), which was \w+/, ""),
+  );
   if (
     reason &&
     (c.status === "PASS" || c.status === "FAIL" || c.status === "BLOCKED") &&
@@ -173,22 +203,48 @@ export function readableReport(model: ReportModel): ReadableReport {
       ? `All ${t.total} tests have a result.`
       : `${t.total - open} of ${t.total} tests have a result; ${open} ${open === 1 ? "was" : "were"} not tested.`;
 
+  // With brief ids, tests follow the brief (A1, A2, …, B1); ones without an id keep their order after them.
+  const ids = model.briefIds ?? [];
+  const idOf = (c: ReportCase) => briefIdOf(c.title, ids);
+  const rank = (c: ReportCase) => {
+    const id = idOf(c);
+    return id ? ids.indexOf(id) : ids.length;
+  };
+  const ordered = ids.length
+    ? model.cases
+        .map((c, i) => ({ c, i }))
+        .sort((a, b) => rank(a.c) - rank(b.c) || a.i - b.i)
+        .map((x) => x.c)
+    : model.cases;
+  const toTest = (c: ReportCase): ReadableTest => {
+    const shown = happened(c);
+    return {
+      briefId: idOf(c),
+      title: readable(c.title),
+      status: c.status,
+      label: STATUS_LABEL[c.status] ?? c.status,
+      expected: readable(c.expected),
+      happened: shown,
+      note: note(c, shown),
+    };
+  };
   const bySuite = new Map<string, ReportCase[]>();
-  for (const c of model.cases) bySuite.set(c.suite, [...(bySuite.get(c.suite) ?? []), c]);
+  for (const c of ordered) bySuite.set(c.suite, [...(bySuite.get(c.suite) ?? []), c]);
   const groups = [...bySuite.entries()].map(([title, cases]) => ({
     title: readable(title),
-    tests: cases.map((c) => {
-      const shown = happened(c);
-      return {
-        title: readable(c.title),
-        status: c.status,
-        label: STATUS_LABEL[c.status] ?? c.status,
-        expected: readable(c.expected),
-        happened: shown,
-        note: note(c, shown),
-      };
-    }),
+    tests: cases.map(toTest),
   }));
+  const all = ordered.map(toTest);
+  const index = ids.length
+    ? all.map((t) => ({
+        id: t.briefId ?? "",
+        check: t.briefId ? t.title.replace(new RegExp(`^${escapeRe(t.briefId)}[.:)]?\\s*`), "") : t.title,
+        label: t.label,
+        status: t.status,
+        notes: t.status === "PASS" ? (t.note ?? "") : t.note ? `${t.happened} ${t.note}` : t.happened,
+      }))
+    : [];
+  const copy = model.savedCopy;
 
   return {
     title: reportTitle(model),
@@ -202,5 +258,23 @@ export function readableReport(model: ReportModel): ReadableReport {
     })),
     total: t.total,
     groups,
+    index,
+    problems: all.filter((x) => x.status === "FAIL"),
+    toolIssues: all.filter((x) => x.status === "INCONCLUSIVE"),
+    blocked: all.filter((x) => x.status === "BLOCKED"),
+    savedCopy: copy
+      ? copy.written
+        ? `A copy of this report was saved to ${copy.path}, as the brief asked.`
+        : `The brief asked for this report to be saved to ${copy.path}; it was not saved there (${readable(copy.error) || "not allowed"}).`
+      : null,
   };
+}
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** The brief id a case title starts with or names ("A3 Login", "Login (A3)"), if it is one of the brief's ids. */
+export function briefIdOf(title: string, ids: string[]): string | null {
+  for (const id of ids)
+    if (new RegExp(`(^|[^A-Za-z0-9])${escapeRe(id)}(?![A-Za-z0-9])`, "i").test(title)) return id;
+  return null;
 }

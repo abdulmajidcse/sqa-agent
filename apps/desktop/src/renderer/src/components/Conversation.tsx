@@ -275,6 +275,7 @@ function ReportCard({ runId }: { runId: string }) {
     PASS: "teal",
     FAIL: "red",
     BLOCKED: "orange",
+    INCONCLUSIVE: "yellow",
     SKIPPED: "gray",
     NOT_TESTED: "gray",
   };

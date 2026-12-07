@@ -327,6 +327,51 @@ ${result(`${origin}/login`, "Sign in", "Sign in to the demo shop.")}
 </body></html>`,
         );
       }
+      // Public preferences page: saving shows a short-lived "saved" toast (about 800 ms), then moves to another page,
+      // like many real apps. A check made after the move cannot see the toast any more.
+      if (path === "/preferences" && method === "GET") {
+        return send(
+          res,
+          200,
+          page(
+            "Preferences",
+            `<div class="card"><h1>Preferences</h1>
+<label for="nick">Display name</label><input id="nick" name="nick" value="QA">
+<button type="button" id="save">Save preferences</button>
+<div id="toast-area"></div></div>
+<script>
+document.getElementById("save").addEventListener("click", () => {
+  const t = document.createElement("div");
+  t.className = "toast"; t.setAttribute("role", "status"); t.textContent = "Preferences saved";
+  document.getElementById("toast-area").appendChild(t);
+  setTimeout(() => { t.remove(); location.href = "/preferences/done"; }, 800);
+});
+</script>`,
+          ),
+        );
+      }
+      if (path === "/preferences/done" && method === "GET")
+        return send(
+          res,
+          200,
+          page("Preferences", `<div class="card"><h1>Your preferences</h1><p>Display name: QA</p></div>`),
+        );
+      // A second public area for tests that span two sites (served on another host name by the same server).
+      if (path === "/storefront" && method === "GET")
+        return send(
+          res,
+          200,
+          page(
+            "Storefront",
+            `<div class="card"><h1>Storefront</h1><p>Welcome to the shop.</p><a href="/storefront/catalogue">Catalogue</a></div>`,
+          ),
+        );
+      if (path === "/storefront/catalogue" && method === "GET")
+        return send(
+          res,
+          200,
+          page("Catalogue", `<div class="card"><h1>Catalogue</h1><p>3 products</p></div>`),
+        );
       if (path === "/help" && method === "GET") {
         return send(
           res,

@@ -115,12 +115,16 @@ test("shortcuts: ⌘B toggles the sidebar, ⌘N opens a new project", async () =
 
 test("the browser is hidden until shown; ⇧⌘B and the title bar button toggle it, and the choice is kept", async () => {
   const mod = process.platform === "darwin" ? "Meta" : "Control";
+  // Earlier tests can leave the browser open (it opens itself on navigation): start from hidden.
+  if (await ui.getByLabel("Address").count()) await ui.getByRole("button", { name: "Hide browser" }).click();
   await expect(ui.getByLabel("Address")).toHaveCount(0);
   await expect(ui.getByTestId("toggle-browser")).toHaveAttribute("aria-pressed", "false");
-  // Shortcuts don't fire while typing in the composer.
-  await ui.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
-  await ui.keyboard.press(`${mod}+Shift+B`);
-  await expect(ui.getByLabel("Address")).toBeVisible();
+  // Shortcuts don't fire while typing in the composer; retry until focus has left it.
+  await expect(async () => {
+    await ui.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    if (!(await ui.getByLabel("Address").count())) await ui.keyboard.press(`${mod}+Shift+B`);
+    await expect(ui.getByLabel("Address")).toBeVisible({ timeout: 1000 });
+  }).toPass({ timeout: 10_000 });
   await ui.getByRole("button", { name: "Hide browser" }).click();
   await expect(ui.getByLabel("Address")).toHaveCount(0);
   await ui.getByRole("button", { name: "Show browser" }).click();
