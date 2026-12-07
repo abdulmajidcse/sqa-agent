@@ -176,7 +176,17 @@ export class TestPlan {
     if (!check.ok) return { ...check, record: c };
     c.status = input.status;
     c.actual = input.actual ?? c.actual;
-    c.statusReason = input.reason ?? (input.skipBasis ? `${input.skipBasis}` : null);
+    c.statusReason =
+      input.status === "INCONCLUSIVE"
+        ? `tool issue: ${input.toolIssue!.trim()}`
+        : input.status === "BLOCKED" && input.blockedBy
+          ? [
+              input.reason,
+              `blocked by ${this.getCase(input.blockedBy).title} (${input.blockedBy}), which was ${this.getCase(input.blockedBy).status ?? "not resolved"}`,
+            ]
+              .filter(Boolean)
+              .join("; ")
+          : (input.reason ?? (input.skipBasis ? `${input.skipBasis}` : null));
     const notPassed = this.dependencyStatuses(id).filter((d) => d.status !== "PASS");
     if (input.status === "PASS" && notPassed.length)
       c.statusReason = [
@@ -246,6 +256,7 @@ export function totals(cases: Iterable<Pick<CaseRecord, "status">>): StatusTotal
     PASS: 0,
     FAIL: 0,
     BLOCKED: 0,
+    INCONCLUSIVE: 0,
     NOT_TESTED: 0,
     SKIPPED: 0,
     total: 0,

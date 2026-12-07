@@ -27,8 +27,11 @@ export const AgentState = z.enum(AGENT_STATES);
 export type AgentState = z.infer<typeof AgentState>;
 export const TERMINAL_STATES: readonly AgentState[] = ["COMPLETED", "CANCELLED", "FAILED"];
 
-/** The only result vocabulary. A case without one of these has not been resolved yet. */
-export const CASE_STATUSES = ["PASS", "FAIL", "BLOCKED", "NOT_TESTED", "SKIPPED"] as const;
+/**
+ * The only result vocabulary. A case without one of these has not been resolved yet. INCONCLUSIVE: the case ran but
+ * the tool could not confirm the outcome (not a product failure).
+ */
+export const CASE_STATUSES = ["PASS", "FAIL", "BLOCKED", "INCONCLUSIVE", "NOT_TESTED", "SKIPPED"] as const;
 export const CaseStatus = z.enum(CASE_STATUSES);
 export type CaseStatus = z.infer<typeof CaseStatus>;
 

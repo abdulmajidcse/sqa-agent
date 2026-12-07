@@ -69,8 +69,8 @@ export function suggestedModels(type: ProviderType, baseUrl?: string | null): Mo
     case "openrouter":
       return OPENROUTER;
     case "omniroute":
-      // The gateway routes whatever the user configured; its /models lists them.
-      return [];
+      // The gateway routes whatever the user configured; its /models lists them. "auto" lets it choose.
+      return [{ id: "auto", label: "Auto (gateway picks)" }];
   }
 }
 

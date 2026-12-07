@@ -546,6 +546,7 @@ export const controlTools: AnyTool<ToolContext>[] = [
           "captcha",
           "file_selection",
           "question",
+          "allow_host",
           "other",
         ]),
         prompt: z.string().min(3).max(1000),

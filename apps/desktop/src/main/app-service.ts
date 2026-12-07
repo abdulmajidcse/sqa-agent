@@ -30,7 +30,7 @@ import {
   transcribe,
   transcriptionModel,
 } from "@sqa/model-gateway";
-import { classifyUrl, isProductionLike } from "@sqa/policy-engine";
+import { briefTarget, hostAllowed, isProductionLike, repoint } from "@sqa/policy-engine";
 import { buildReportModel, renderDocx, renderHtml, renderMarkdown, reportTitle } from "@sqa/report-engine";
 import {
   type ActionMode,
@@ -658,13 +658,15 @@ export class AppService {
    * The project's environment for a run started from the composer. The target is the first web address in the goal,
    * else (for a message about testing a site) the page open in the project's browser or the environment the project
    * already has, else none: a general chat with any site allowed (`GENERAL_URL`). The project keeps
-   * one environment, re-pointed when the target changes; it is classified from its URL (unknown hosts count as
-   * production) and only its host is allowed.
+   * one environment, re-pointed when the target changes. Every host written in the message or its attached brief files
+   * is allowed (`briefTarget`; a re-pointed environment adds them to its list), and the environment's kind is the most
+   * production-like of them (unknown hosts count as production).
    */
-  async resolveEnvironment(projectId: string, goal: string) {
+  async resolveEnvironment(projectId: string, goal: string, briefTexts: string[] = []) {
     const project = await this.repos.projects.get(projectId);
     if (!project) throw new Error("unknown project");
-    const fromGoal = goal.match(/https?:\/\/[^\s<>"'`)\]]+/i)?.[0]?.replace(/[.,;:!?]+$/, "");
+    const fromBrief = briefTarget([goal, ...briefTexts]);
+    const fromGoal = fromBrief?.baseUrl;
     const browsing = this.userBrowsers.get(projectId)?.activeUrl;
     const existing = project.environments.find((e) => e.baseUrl !== GENERAL_URL);
     // Without an address, the open page (or the project's site) is the target only for a message about testing a
@@ -696,27 +698,24 @@ export class AppService {
         })
       );
     }
-    const url = new URL(target);
-    url.hash = "";
-    // The run starts at the address given; the agent may move anywhere on that host.
-    const baseUrl = url.toString();
-    const host = url.hostname;
+    // The run starts at the first address given; it may visit every host the user wrote (and their subdomains).
+    const next = fromBrief ?? briefTarget([target])!;
     if (existing) {
-      if (existing.baseUrl === baseUrl) return existing;
-      const sameHost = new URL(existing.baseUrl).hostname === host;
-      const updated = await this.repos.projects.updateEnvironment(existing.id, {
-        name: host,
-        baseUrl,
-        ...(sameHost ? {} : { kind: classifyUrl(baseUrl).kind, allowedDomains: [host] }),
-      });
+      const merged = repoint(existing, next);
+      if (
+        existing.baseUrl === merged.baseUrl &&
+        merged.allowedDomains.every((d) => existing.allowedDomains.includes(d))
+      )
+        return existing;
+      const updated = await this.repos.projects.updateEnvironment(existing.id, merged);
       return updated!;
     }
     return this.repos.projects.addEnvironment({
       projectId,
-      name: host,
-      baseUrl,
-      kind: classifyUrl(baseUrl).kind,
-      allowedDomains: [host],
+      name: next.name,
+      baseUrl: next.baseUrl,
+      kind: next.kind,
+      allowedDomains: next.allowedDomains,
       credentialRefs: {},
       qaRecordPrefixes: [],
       actionMode: null,
@@ -863,7 +862,11 @@ export class AppService {
     for (const token of input.attachments ?? []) this.pendingAttachments.delete(token);
     const env = input.environmentId
       ? await this.repos.projects.environment(input.environmentId)
-      : await this.resolveEnvironment(input.projectId, input.followUp ?? input.goal);
+      : await this.resolveEnvironment(
+          input.projectId,
+          input.followUp ?? input.goal,
+          attachments.flatMap((a) => (a.kind === "text" ? [a.text] : [])),
+        );
     if (!env || env.projectId !== input.projectId) throw new Error("unknown environment");
     const saved = await this.providerConfig(input.providerId);
     const cfg = input.model ? { ...saved, model: input.model } : saved;
@@ -871,12 +874,13 @@ export class AppService {
     if (cfg.type !== "mock" && cfg.apiKeyRef && !apiKey)
       throw new Error(`no secret stored for ${cfg.apiKeyRef}`);
     const provider = createProvider(cfg, apiKey);
-    const allowed = env.allowedDomains.length ? env.allowedDomains : [new URL(env.baseUrl).hostname];
+    // One list shared with the runtime: a host the user allows during the run is added to it (`onHostAllowed`).
+    const allowed = env.allowedDomains.length ? [...env.allowedDomains] : [new URL(env.baseUrl).hostname];
     const project = await this.repos.projects.get(input.projectId);
     const host = new ElectronBrowserHost({
       window: this.window,
       partition: `persist:project-${input.projectId}`,
-      allowedHost: (h) => allowed.some((d) => d === "*" || h === d || h.endsWith(`.${d}`)),
+      allowedHost: (h) => hostAllowed(h, allowed),
       onBlockedNavigation: (url) => {
         this.push(runIdRef.id, { type: "event", event: "navigation_blocked", payload: { url } });
         // Recorded in the run's audit log too, not only shown in the UI.
@@ -907,6 +911,9 @@ export class AppService {
       },
     };
     const r = await createRun({
+      onHostAllowed: (h) => {
+        if (!allowed.includes(h)) allowed.push(h);
+      },
       repos: this.repos,
       credentials: this.credentials,
       dataDir: this.dataDir,

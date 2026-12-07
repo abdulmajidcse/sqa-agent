@@ -129,6 +129,7 @@ export function StatusIcon({ status, size = 16 }: { status: string | null | unde
   if (s === "PASS") return <IconCircleCheck {...common} />;
   if (s === "FAIL") return <IconCircleX {...common} />;
   if (s === "BLOCKED") return <IconBan {...common} />;
+  if (s === "INCONCLUSIVE") return <IconHourglass {...common} />;
   if (s === "SKIPPED") return <IconCircleMinus {...common} />;
   if (s === "NOT_TESTED") return <IconCircleDashed {...common} />;
   if (s === "RUNNING") return <IconLoader2 {...common} className="spin" />;

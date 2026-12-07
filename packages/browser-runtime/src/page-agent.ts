@@ -8,6 +8,7 @@
  *   resolve(id)         → { ok, box, reason } actionability check for the element id
  *   fieldState(id)      → { value, checked, focused }
  *   textMatches(text)   → whether the page's visible text includes the string
+ * and reports short-lived messages (toasts, status/alert/live regions) to the runtime as they appear.
  */
 export const PAGE_AGENT_SOURCE = String.raw`(() => {
 if (window.__sqa) return;
@@ -187,6 +188,43 @@ function visibleText(maxLines) {
 function signature(el) {
   return [el.name, el.value, el.enabled, el.checked].join('|');
 }
+
+// Short-lived messages (toasts, status and alert regions, live regions) are reported the moment they appear, through a
+// binding that exists only in this isolated world, so a message that is gone before a check (or a page that navigates
+// right after it) is still on record. Only the text is sent.
+const TRANSIENT = '[role=status],[role=alert],[aria-live]:not([aria-live=off]),output,[class*=toast],[class*=snackbar],[class*=flash],[class*=notification]';
+const reported = new Map();
+function reportTransient(el) {
+  const report = globalThis.__sqaTransient;
+  if (typeof report !== 'function' || !isVisible(el)) return;
+  const t = text(el.innerText || el.textContent).slice(0, 300);
+  if (!t) return;
+  const last = reported.get(el);
+  if (last === t) return;
+  reported.set(el, t);
+  try { report(JSON.stringify({ text: t, role: el.getAttribute('role') || el.getAttribute('aria-live') || el.tagName.toLowerCase() })); } catch {}
+}
+function scanTransient(node) {
+  const el = node.nodeType === 1 ? node : node.parentElement;
+  if (!el) return;
+  const host = el.closest(TRANSIENT);
+  if (host) reportTransient(host);
+  if (el.querySelectorAll) el.querySelectorAll(TRANSIENT).forEach(reportTransient);
+}
+function watchTransient() {
+  if (!document.documentElement) return;
+  new MutationObserver((records) => {
+    for (const r of records) {
+      if (r.type === 'characterData') scanTransient(r.target);
+      else if (r.type === 'attributes') scanTransient(r.target);
+      else r.addedNodes.forEach(scanTransient);
+      if (r.type === 'childList') scanTransient(r.target);
+    }
+  }).observe(document.documentElement, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['class', 'style', 'hidden', 'role'] });
+  scanTransient(document.documentElement);
+}
+if (document.documentElement) watchTransient();
+else document.addEventListener('readystatechange', watchTransient, { once: true });
 
 window.__sqa = {
   observe(opts) {

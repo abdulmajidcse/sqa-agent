@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +9,7 @@ import { analyzeFile } from "@sqa/file-analysis";
 import { FixtureManager } from "@sqa/fixture-manager";
 import { KnowledgeService } from "@sqa/knowledge-service";
 import { createProvider, MockProvider, SYSTEM_PROMPT } from "@sqa/model-gateway";
+import { briefTarget } from "@sqa/policy-engine";
 import { buildReportModel, renderDocx, renderMarkdown } from "@sqa/report-engine";
 import { Redactor, silentLogger } from "@sqa/shared";
 import { createRepositories, MemoryCredentialStore, openStorage, type Storage } from "@sqa/storage";
@@ -1291,6 +1292,478 @@ describe("a brief that lists the flows", () => {
     const md = renderMarkdown(buildReportModel(await reportInput(repos, r.run.id, { appVersion: "test" })));
     expect(md).toMatch(/^# Order handling flows: local demo\n/);
     expect(md).toContain("**What happened:** Not tested: testing ended before this test was reached.");
+  }, 120_000);
+});
+
+/** A model that plays a fixed list of turns; `out` reads earlier results by call id. */
+function scriptedProvider(
+  turns: (
+    out: (id: string) => Record<string, unknown> | undefined,
+  ) => (import("@sqa/shared").ToolCall[] | null)[],
+  errors: string[] = [],
+): import("@sqa/shared").ModelProvider {
+  let turn = 0;
+  return {
+    id: "scripted",
+    getCapabilities: () => new MockProvider().getCapabilities(),
+    testConnection: () => new MockProvider().testConnection(),
+    cancel: async () => undefined,
+    continueResponse: async () => ({ type: "completion", summary: "x" }),
+    createResponse: async (r) => {
+      const results = r.messages.flatMap((m) => (m.role === "tool" ? m.results : []));
+      for (const x of results) if (!x.ok && x.error && !errors.includes(x.error)) errors.push(x.error);
+      const out = (id: string) =>
+        results.find((x) => x.callId === id)?.output as Record<string, unknown> | undefined;
+      const next = turns(out)[turn++];
+      return next ? { type: "tool_calls", calls: next } : { type: "completion", summary: "done" };
+    },
+  };
+}
+
+async function scriptedRun(
+  reuse: Awaited<ReturnType<typeof setup>>,
+  provider: import("@sqa/shared").ModelProvider,
+  goal: string,
+  human?: HumanInterface,
+) {
+  const { repos, credentials, project, env } = reuse;
+  const knowledge = new KnowledgeService(repos.knowledge, new Redactor());
+  const r = await createRun({
+    repos,
+    credentials,
+    dataDir: dir,
+    projectId: project.id,
+    environmentId: env.id,
+    providerConfigId: "scripted",
+    providerLabel: "scripted",
+    provider,
+    system: SYSTEM_PROMPT,
+    goal,
+    host: await ChromiumTestHost.launch(),
+    human: human ?? { approve: async () => "allow_once", userInput: async () => ({ completed: true }) },
+    fixtures: (c) =>
+      new FixtureManager(repos.fixtures, {
+        projectId: project.id,
+        libraryDir: join(dir, "fixtures"),
+        sandboxDir: c.sandboxDir,
+        environmentKind: c.environmentKind,
+        destinationHost: c.destinationHost,
+      }),
+    knowledge: (k) => knowledge.retriever(project.id, k),
+    downloads: { analyze: (p, f, m) => analyzeFile(p, f, m) },
+    log: silentLogger,
+    appVersion: "test",
+  });
+  const state = await r.runtime.run();
+  await r.dispose();
+  return { state, detail: (await repos.runs.detail(r.run.id))!, runId: r.run.id };
+}
+
+describe("short-lived messages", () => {
+  it("a toast shown for 800 ms before the page moves on still passes message_appeared_since, and the case PASSes", async () => {
+    const reuse = await setup("local", true, "/preferences");
+    const errors: string[] = [];
+    let assertion: Record<string, unknown> | undefined;
+    let lateText: Record<string, unknown> | undefined;
+    const save = (out: (id: string) => Record<string, unknown> | undefined) =>
+      ((out("open")?.observation as { elements?: { id: string; name: string }[] })?.elements ?? []).find(
+        (e) => e.name === "Save preferences",
+      )?.id;
+    const provider = scriptedProvider((out) => {
+      assertion = out("msg");
+      lateText = out("late");
+      return [
+        [
+          { id: "open", name: "browser_open", arguments: { url: `${reuse.env.baseUrl}` } },
+          { id: "s", name: "test_create_suite", arguments: { title: "Preferences" } },
+        ],
+        [
+          {
+            id: "c",
+            name: "test_create_case",
+            arguments: {
+              suiteId: out("s")?.id,
+              title: "Save preferences",
+              objective: "Save",
+              expected: "A 'Preferences saved' message appears",
+            },
+          },
+        ],
+        [
+          { id: "run", name: "test_update_case", arguments: { caseId: out("c")?.id, state: "running" } },
+          { id: "click", name: "browser_click", arguments: { elementId: save(out) } },
+          { id: "moved", name: "browser_wait", arguments: { urlContains: "/preferences/done", ms: 5000 } },
+          { id: "ev", name: "evidence_capture", arguments: { title: "After saving" } },
+        ],
+        [
+          // The toast is gone and the page has moved: a plain text check can no longer see it.
+          {
+            id: "late",
+            name: "test_record_assertion",
+            arguments: {
+              caseId: out("c")?.id,
+              description: "message still on the page",
+              check: { type: "text_present", text: "Preferences saved", waitMs: 300 },
+            },
+          },
+        ],
+        [
+          {
+            id: "msg",
+            name: "test_record_assertion",
+            arguments: {
+              caseId: out("c")?.id,
+              description: "The saved message appeared after saving",
+              check: { type: "message_appeared_since", text: "Preferences saved", since: "case_start" },
+            },
+          },
+        ],
+        [
+          // The late text check failed, so PASS is refused; the tool, not the product, missed it.
+          { id: "pass", name: "test_record_result", arguments: { caseId: out("c")?.id, status: "PASS" } },
+        ],
+        [
+          {
+            id: "fail",
+            name: "test_record_result",
+            arguments: {
+              caseId: out("c")?.id,
+              status: "FAIL",
+              actual: "The toast had already disappeared when checked; the product works.",
+              failureClassification: "AUTOMATION_DEFECT",
+            },
+          },
+        ],
+        [
+          {
+            id: "inc",
+            name: "test_record_result",
+            arguments: {
+              caseId: out("c")?.id,
+              status: "INCONCLUSIVE",
+              toolIssue: "a text check made after the page moved on could not see the message",
+            },
+          },
+        ],
+        [
+          { id: "f", name: "test_finish", arguments: { summary: "Done" } },
+          { id: "done", name: "control_complete", arguments: { summary: "Done" } },
+        ],
+      ];
+    }, errors);
+    const { state, detail } = await scriptedRun(reuse, provider, "test saving preferences");
+    expect(state).toBe("COMPLETED");
+    expect(lateText).toMatchObject({ passed: false });
+    expect(assertion).toMatchObject({ passed: true, actual: 'appeared: "Preferences saved"' });
+    expect(errors.some((e) => /PASS is not allowed while an assertion failed/.test(e))).toBe(true);
+    expect(
+      errors.some((e) => /FAIL is not allowed when the actual result says the product behaved/.test(e)),
+    ).toBe(true);
+    expect(detail.cases[0]!.status).toBe("INCONCLUSIVE");
+  }, 120_000);
+
+  it("with only message_appeared_since, the same flow ends PASS", async () => {
+    const reuse = await setup("local", true, "/preferences");
+    const provider = scriptedProvider((out) => {
+      const save = (
+        (out("open")?.observation as { elements?: { id: string; name: string }[] })?.elements ?? []
+      ).find((e) => e.name === "Save preferences")?.id;
+      return [
+        [
+          { id: "open", name: "browser_open", arguments: { url: reuse.env.baseUrl } },
+          { id: "s", name: "test_create_suite", arguments: { title: "Preferences" } },
+        ],
+        [
+          {
+            id: "c",
+            name: "test_create_case",
+            arguments: {
+              suiteId: out("s")?.id,
+              title: "Save preferences",
+              objective: "Save",
+              expected: "Saved message",
+            },
+          },
+        ],
+        [
+          { id: "run", name: "test_update_case", arguments: { caseId: out("c")?.id, state: "running" } },
+          { id: "click", name: "browser_click", arguments: { elementId: save } },
+          { id: "moved", name: "browser_wait", arguments: { urlContains: "/preferences/done", ms: 5000 } },
+          { id: "ev", name: "evidence_capture", arguments: { title: "After saving" } },
+          {
+            id: "msg",
+            name: "test_record_assertion",
+            arguments: {
+              caseId: out("c")?.id,
+              description: "The saved message appeared",
+              check: { type: "message_appeared_since", text: "preferences saved", since: "case_start" },
+            },
+          },
+          {
+            id: "url",
+            name: "test_record_assertion",
+            arguments: {
+              caseId: out("c")?.id,
+              description: "The page moved on",
+              check: { type: "url_contains", value: "/preferences/done" },
+            },
+          },
+          { id: "pass", name: "test_record_result", arguments: { caseId: out("c")?.id, status: "PASS" } },
+        ],
+        [
+          { id: "f", name: "test_finish", arguments: { summary: "Done" } },
+          { id: "done", name: "control_complete", arguments: { summary: "Done" } },
+        ],
+      ];
+    });
+    const { state, detail } = await scriptedRun(reuse, provider, "test saving preferences");
+    expect(state).toBe("COMPLETED");
+    expect(detail.cases[0]!.status).toBe("PASS");
+  }, 120_000);
+});
+
+describe("a brief that names two sites", () => {
+  it("allows both hosts, checks them before planning, and tests each with no case skipped for its domain", async () => {
+    demo = await startDemoTarget({ otp: false });
+    const repos = createRepositories(storage.db);
+    const credentials = new MemoryCredentialStore();
+    const project = await repos.projects.create({ name: "Two sites" });
+    const merchant = `http://merchant.localhost:${demo.port}/preferences`;
+    const shop = `http://shop1.store.localhost:${demo.port}/storefront`;
+    const goal = `QA the merchant dashboard at ${merchant} and the storefront at ${shop}.`;
+    // The same resolution the composer uses: every host the brief writes is allowed.
+    const target = briefTarget([goal])!;
+    const env = await repos.projects.addEnvironment({
+      projectId: project.id,
+      name: target.name,
+      baseUrl: target.baseUrl,
+      kind: target.kind,
+      allowedDomains: target.allowedDomains,
+      credentialRefs: {},
+      qaRecordPrefixes: [],
+      actionMode: null,
+    });
+    await FixtureManager.ensureBuiltins(repos.fixtures, join(dir, "fixtures"));
+    const asked: string[] = [];
+    const { state, detail, runId } = await scriptedRun(
+      { repos, credentials, project, env },
+      new MockProvider(),
+      goal,
+      {
+        approve: async () => "allow_once",
+        userInput: async (r) => {
+          asked.push(r.kind);
+          return { completed: true };
+        },
+      },
+    );
+    expect(state).toBe("COMPLETED");
+    expect(env.allowedDomains).toEqual(["merchant.localhost", "shop1.store.localhost"]);
+    expect(asked).toEqual([]);
+    const preflight = (await repos.events.byType(runId, "preflight"))[0]!.payload as {
+      results: { url: string; ok: boolean }[];
+    };
+    expect(preflight.results.map((r) => [r.url, r.ok])).toEqual([
+      [merchant, true],
+      [shop, true],
+    ]);
+    expect(detail.cases.map((c) => [c.title, c.status])).toEqual([
+      [`Site merchant.localhost:${demo.port} loads`, "PASS"],
+      [`Site shop1.store.localhost:${demo.port} loads`, "PASS"],
+    ]);
+    expect(detail.cases.some((c) => c.status === "SKIPPED")).toBe(false);
+    expect(detail.steps.filter((s) => s.policyDecision === "deny")).toEqual([]);
+  }, 120_000);
+
+  it("a host the agent meets while browsing is asked about, and refused it is denied and BLOCKED, not SKIPPED", async () => {
+    const reuse = await setup("local", true, "/storefront");
+    const errors: string[] = [];
+    const asked: string[] = [];
+    const provider = scriptedProvider(
+      (out) => [
+        [{ id: "s", name: "test_create_suite", arguments: { title: "Links" } }],
+        [
+          {
+            id: "c",
+            name: "test_create_case",
+            arguments: {
+              suiteId: out("s")?.id,
+              title: "Partner site",
+              objective: "Open the partner page",
+              expected: "Opens",
+            },
+          },
+        ],
+        [
+          { id: "run", name: "test_update_case", arguments: { caseId: out("c")?.id, state: "running" } },
+          {
+            id: "open",
+            name: "browser_open",
+            arguments: { url: `http://partner.localhost:${demo.port}/help` },
+          },
+        ],
+        [
+          {
+            id: "b",
+            name: "test_record_result",
+            arguments: {
+              caseId: out("c")?.id,
+              status: "BLOCKED",
+              blocker: "partner.localhost was not allowed",
+            },
+          },
+        ],
+        [
+          { id: "f", name: "test_finish", arguments: { summary: "Done" } },
+          { id: "done", name: "control_complete", arguments: { summary: "Done" } },
+        ],
+      ],
+      errors,
+    );
+    const { detail } = await scriptedRun(reuse, provider, "check the partner link", {
+      approve: async () => "allow_once",
+      userInput: async (r) => {
+        asked.push(`${r.kind}: ${r.prompt}`);
+        return { completed: false };
+      },
+    });
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toMatch(/^allow_host: .*partner\.localhost/);
+    expect(errors.find((e) => /domain\.not_allowed/.test(e))).toMatch(
+      /record the cases that need this host as BLOCKED/,
+    );
+    expect(detail.cases[0]!.status).toBe("BLOCKED");
+    expect(detail.steps.find((s) => s.tool === "browser_open")!.policyDecision).toBe("deny");
+  }, 120_000);
+});
+
+describe("a brief with ids and a dependency rule", () => {
+  it("cites A3 on B9 (and nothing on B12), lists the report in brief order and saves the copy the brief asked for", async () => {
+    const reuse = await setup("local", true, "/help");
+    const workspace = join(dir, "ws");
+    mkdirSync(workspace, { recursive: true });
+    const brief = [
+      "Save the report to qa/report.md.",
+      "- [ ] **A3. Pay by card**",
+      "- [ ] **B9. Refund an order**",
+      "- [ ] **B12. Read the help page**",
+      "If A3 is blocked, mark B9 BLOCKED.",
+    ].join("\n");
+    const provider = scriptedProvider((out) => {
+      const id = (k: string) => out(k)?.id as string | undefined;
+      return [
+        [
+          { id: "open", name: "browser_open", arguments: { url: reuse.env.baseUrl } },
+          { id: "s", name: "test_create_suite", arguments: { title: "Brief" } },
+        ],
+        // Created out of brief order on purpose.
+        [
+          {
+            id: "b12",
+            name: "test_create_case",
+            arguments: {
+              suiteId: id("s"),
+              title: "B12 Read the help page",
+              objective: "Help",
+              expected: "Help shown",
+            },
+          },
+          {
+            id: "a3",
+            name: "test_create_case",
+            arguments: { suiteId: id("s"), title: "A3 Pay by card", objective: "Pay", expected: "Paid" },
+          },
+          {
+            id: "b9",
+            name: "test_create_case",
+            arguments: {
+              suiteId: id("s"),
+              title: "B9 Refund an order",
+              objective: "Refund",
+              expected: "Refunded",
+            },
+          },
+        ],
+        [
+          { id: "dep", name: "test_add_dependency", arguments: { caseId: id("b9"), dependsOn: id("a3") } },
+          {
+            id: "a3b",
+            name: "test_mark_blocked",
+            arguments: { caseId: id("a3"), blocker: "No payment method is set up" },
+          },
+          {
+            id: "b9b",
+            name: "test_record_result",
+            arguments: { caseId: id("b9"), status: "BLOCKED", blocker: "A3 is blocked", blockedBy: id("a3") },
+          },
+          { id: "run", name: "test_update_case", arguments: { caseId: id("b12"), state: "running" } },
+          { id: "re", name: "browser_reload", arguments: {} },
+          { id: "ev", name: "evidence_capture", arguments: { title: "Help" } },
+          {
+            id: "as",
+            name: "test_record_assertion",
+            arguments: {
+              caseId: id("b12"),
+              description: "Help heading",
+              check: { type: "text_present", text: "Help" },
+            },
+          },
+          { id: "p", name: "test_record_result", arguments: { caseId: id("b12"), status: "PASS" } },
+        ],
+        [
+          { id: "f", name: "test_finish", arguments: { summary: "Done" } },
+          {
+            id: "done",
+            name: "control_complete",
+            arguments: { summary: "Done", title: "Payments and help" },
+          },
+        ],
+      ];
+    });
+    const knowledge = new KnowledgeService(reuse.repos.knowledge, new Redactor());
+    const r = await createRun({
+      repos: reuse.repos,
+      credentials: reuse.credentials,
+      dataDir: dir,
+      projectId: reuse.project.id,
+      environmentId: reuse.env.id,
+      providerConfigId: "scripted",
+      providerLabel: "scripted",
+      provider,
+      system: SYSTEM_PROMPT,
+      goal: "complete the qa in the attached brief",
+      attachments: [{ kind: "text", name: "brief.md", mediaType: "text/markdown", text: brief }],
+      workspace,
+      host: await ChromiumTestHost.launch(),
+      human: { approve: async () => "allow_once", userInput: async () => ({ completed: true }) },
+      fixtures: (c) =>
+        new FixtureManager(reuse.repos.fixtures, {
+          projectId: reuse.project.id,
+          libraryDir: join(dir, "fixtures"),
+          sandboxDir: c.sandboxDir,
+          environmentKind: c.environmentKind,
+          destinationHost: c.destinationHost,
+        }),
+      knowledge: (k) => knowledge.retriever(reuse.project.id, k),
+      downloads: { analyze: (p, f, m) => analyzeFile(p, f, m) },
+      log: silentLogger,
+      appVersion: "test",
+    });
+    expect(await r.runtime.run()).toBe("COMPLETED");
+    await r.dispose();
+    const md = renderMarkdown(
+      buildReportModel(await reportInput(reuse.repos, r.run.id, { appVersion: "test" })),
+    );
+    const rows = md.split("\n").filter((l) => /^\| (A3|B9|B12) \|/.test(l));
+    expect(rows.map((l) => l.split(" | ")[0])).toEqual(["| A3", "| B9", "| B12"]);
+    expect(rows[1]).toContain("Depends on A3 Pay by card, which was blocked");
+    expect(rows[2]).not.toMatch(/A3/);
+    const results = md.split("## Test results")[1]!;
+    expect(results.indexOf("A3 Pay by card")).toBeLessThan(results.indexOf("B12 Read the help page"));
+    // The copy the brief asked for is the Markdown report, in the workspace.
+    const saved = readFileSync(join(workspace, "qa", "report.md"), "utf8");
+    expect(saved).toContain("| ID | Check | Result | Notes |");
+    expect(saved).toContain("A copy of this report was saved to");
   }, 120_000);
 });
 

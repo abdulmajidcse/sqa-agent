@@ -101,7 +101,7 @@ interface RunDetail {
   reports: { format: string; storagePath: string }[];
 }
 
-const ORDER = ["PASS", "FAIL", "BLOCKED", "SKIPPED", "NOT_TESTED", "RUNNING", "PLANNED"];
+const ORDER = ["PASS", "FAIL", "BLOCKED", "INCONCLUSIVE", "SKIPPED", "NOT_TESTED", "RUNNING", "PLANNED"];
 const caseStatus = (c: CaseRow) => c.status ?? (c.startedAt ? "RUNNING" : "PLANNED");
 
 function useRunDetail() {

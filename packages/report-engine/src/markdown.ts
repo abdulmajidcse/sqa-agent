@@ -12,6 +12,7 @@ const ICON: Record<string, string> = {
   PASS: "✅",
   FAIL: "❌",
   BLOCKED: "⛔",
+  INCONCLUSIVE: "❓",
   NOT_TESTED: "⏸️",
   SKIPPED: "↷",
   UNRESOLVED: "❔",
@@ -40,20 +41,30 @@ export function renderMarkdown(model: ReportModel): string {
   const s: string[] = [`# ${md(r.title)}`, ""];
   if (r.subtitle) s.push(md(r.subtitle), "");
   s.push("## Summary", "", r.completeness, "");
+  if (r.savedCopy) s.push(md(r.savedCopy), "");
   s.push(
     `| ${r.counts.map((c) => c.label).join(" | ")} | Total |`,
     `|${r.counts.map(() => " --- |").join("")} --- |`,
     `| ${r.counts.map((c) => c.count).join(" | ")} | ${r.total} |`,
     "",
   );
-  const problems = r.groups
-    .flatMap((g) => g.tests)
-    .filter((t) => t.status === "FAIL" || t.status === "BLOCKED");
-  if (problems.length) {
-    s.push("## Problems found", "");
-    for (const t of problems) s.push(`- ${ICON[t.status]} ${md(t.title)}: **${t.label}**`);
+  if (r.index.length) {
+    s.push("## Checklist", "", "| ID | Check | Result | Notes |", "| --- | --- | --- | --- |");
+    for (const row of r.index)
+      s.push(
+        `| ${md(row.id)} | ${md(row.check)} | ${ICON[row.status] ?? ""} ${row.label} | ${md(row.notes)} |`,
+      );
     s.push("");
   }
+  const list = (heading: string, tests: ReadableTest[]) => {
+    if (!tests.length) return;
+    s.push(`## ${heading}`, "");
+    for (const t of tests) s.push(`- ${ICON[t.status]} ${md(t.title)}: **${t.label}**`);
+    s.push("");
+  };
+  list("Problems found", r.problems);
+  list("Tool issues", r.toolIssues);
+  list("Blocked", r.blocked);
   s.push("## Test results", "");
   if (!r.groups.length) s.push("_No tests were recorded._", "");
   for (const g of r.groups) {

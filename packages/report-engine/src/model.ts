@@ -96,6 +96,10 @@ export interface ReportModel {
   reconciliation: { ok: boolean; problems: string[] };
   suites: { id: string; title: string; totals: StatusTotals }[];
   cases: ReportCase[];
+  /** Item ids the brief listed, in its order (A1, A2, …); the readable report follows them. */
+  briefIds: string[];
+  /** Where the brief asked for the report to be saved, and whether the Markdown copy was written there. */
+  savedCopy: { path: string; written: boolean; error?: string } | null;
   coverage: ReturnType<typeof coverageLedger>;
   workflow: {
     nodes: { key: string; label: string; kind: string; verification: string }[];
@@ -310,6 +314,15 @@ export function buildReportModel(input: ReportInput, now = new Date()): ReportMo
     reconciliation: { ok: rec.ok, problems: rec.problems },
     suites,
     cases,
+    briefIds: [
+      ...new Set(
+        input.events
+          .filter((e) => e.type === "brief_checklist")
+          .flatMap((e) => (e.payload as { ids?: string[] }).ids ?? []),
+      ),
+    ],
+    savedCopy:
+      (input.events.findLast((e) => e.type === "report_copy")?.payload as ReportModel["savedCopy"]) ?? null,
     coverage,
     workflow: {
       nodes: input.workflow.nodes.map((n) => ({

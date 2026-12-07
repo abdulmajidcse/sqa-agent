@@ -20,26 +20,52 @@ function base(name: string, description: string) {
 
 const Id = z.string().min(3).max(64);
 
+/** How long a text or element check waits for the page to get there; short-lived UI needs `message_appeared_since`. */
+export const DEFAULT_WAIT_MS = 3_000;
+export const MAX_WAIT_MS = 15_000;
+const WaitMs = z
+  .number()
+  .int()
+  .min(0)
+  .max(MAX_WAIT_MS)
+  .optional()
+  .describe(
+    `How long to wait for the check to hold, in ms (default ${DEFAULT_WAIT_MS}, at most ${MAX_WAIT_MS}).`,
+  );
+
 /** Deterministic checks the application evaluates itself. */
 export const AssertionCheck = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("text_present"), text: z.string().min(1).max(300) }),
-  z.object({ type: z.literal("text_absent"), text: z.string().min(1).max(300) }),
+  z.object({ type: z.literal("text_present"), text: z.string().min(1).max(300), waitMs: WaitMs }),
+  z.object({ type: z.literal("text_absent"), text: z.string().min(1).max(300), waitMs: WaitMs }),
+  z.object({
+    type: z.literal("message_appeared_since"),
+    text: z.string().min(1).max(300),
+    since: z.enum(["case_start", "last_action"]).default("last_action"),
+    waitMs: WaitMs,
+  }),
   z.object({ type: z.literal("url_contains"), value: z.string().min(1).max(300) }),
   z.object({ type: z.literal("url_not_contains"), value: z.string().min(1).max(300) }),
   z.object({ type: z.literal("title_contains"), value: z.string().min(1).max(300) }),
-  z.object({ type: z.literal("element_present"), elementId: z.string().regex(/^e\d+$/) }),
-  z.object({ type: z.literal("element_absent"), elementId: z.string().regex(/^e\d+$/) }),
-  z.object({ type: z.literal("element_role_present"), role: z.string().max(40), name: z.string().max(200) }),
-  z.object({ type: z.literal("element_enabled"), elementId: z.string().regex(/^e\d+$/) }),
+  z.object({ type: z.literal("element_present"), elementId: z.string().regex(/^e\d+$/), waitMs: WaitMs }),
+  z.object({ type: z.literal("element_absent"), elementId: z.string().regex(/^e\d+$/), waitMs: WaitMs }),
+  z.object({
+    type: z.literal("element_role_present"),
+    role: z.string().max(40),
+    name: z.string().max(200),
+    waitMs: WaitMs,
+  }),
+  z.object({ type: z.literal("element_enabled"), elementId: z.string().regex(/^e\d+$/), waitMs: WaitMs }),
   z.object({
     type: z.literal("element_text_equals"),
     elementId: z.string().regex(/^e\d+$/),
     text: z.string().max(500),
+    waitMs: WaitMs,
   }),
   z.object({
     type: z.literal("element_text_contains"),
     elementId: z.string().regex(/^e\d+$/),
     text: z.string().max(500),
+    waitMs: WaitMs,
   }),
   z.object({
     type: z.literal("field_value_equals"),
@@ -59,10 +85,25 @@ export const AssertionCheck = z.discriminatedUnion("type", [
 ]);
 export type AssertionCheck = z.infer<typeof AssertionCheck>;
 
-async function evaluate(
-  check: AssertionCheck,
-  ctx: ToolContext,
-): Promise<{ passed: boolean; expected: string; actual: string }> {
+type Outcome = { passed: boolean; expected: string; actual: string };
+
+/**
+ * Evaluates a check. Text and element checks are polled until they hold or `waitMs` passes (default
+ * `DEFAULT_WAIT_MS`), so a page still rendering is not reported as a failure; the final reading is what is recorded.
+ */
+export async function evaluate(check: AssertionCheck, ctx: ToolContext): Promise<Outcome> {
+  const waitMs = "waitMs" in check ? (check.waitMs ?? DEFAULT_WAIT_MS) : 0;
+  let r = await evaluateOnce(check, ctx);
+  if (r.passed || waitMs <= 0) return r;
+  const deadline = Date.now() + Math.min(waitMs, MAX_WAIT_MS);
+  while (!r.passed && Date.now() < deadline && !ctx.signal.aborted) {
+    await new Promise((res) => setTimeout(res, 150));
+    r = await evaluateOnce(check, ctx).catch(() => r);
+  }
+  return r;
+}
+
+async function evaluateOnce(check: AssertionCheck, ctx: ToolContext): Promise<Outcome> {
   const tab = ctx.browser.active;
   const obs = () => ctx.browser.observe({ maxElements: 400 });
   switch (check.type) {
@@ -80,6 +121,36 @@ async function evaluate(
         passed: ok,
         expected: `page does not contain "${check.text}"`,
         actual: ok ? "absent" : "present on the page",
+      };
+    }
+    case "message_appeared_since": {
+      // Every tab: a message may show on the page that opened a new one, or just before a navigation.
+      const since =
+        check.since === "case_start"
+          ? (() => {
+              const c = ctx.step.caseId ? ctx.plan.cases.get(ctx.step.caseId) : undefined;
+              return c?.startedAt ? Date.parse(c.startedAt) : 0;
+            })()
+          : undefined;
+      const tabs = ctx.browser.tabList().map((t) => ctx.browser.tab(t.id));
+      const needle = check.text.replace(/\s+/g, " ").trim().toLowerCase();
+      const hit = tabs
+        .flatMap((t) =>
+          since === undefined
+            ? t.transientMessages.filter((m) => m.seq > t.lastActionSeq)
+            : t.transientMessages.filter((m) => Date.parse(m.at) >= since),
+        )
+        .find((m) => m.text.toLowerCase().includes(needle));
+      const recent = tabs
+        .flatMap((t) => t.transientMessages)
+        .slice(-5)
+        .map((m) => `"${m.text}"`);
+      return {
+        passed: !!hit,
+        expected: `a message containing "${check.text}" appeared since ${check.since === "case_start" ? "the case started" : "the last action"}`,
+        actual: hit
+          ? `appeared: "${ctx.redactor.text(hit.text)}"`
+          : `no such message; recent messages: ${ctx.redactor.text(recent.join(", ")) || "none"}`,
       };
     }
     case "url_contains":
@@ -363,7 +434,7 @@ export const testingTools: AnyTool<ToolContext>[] = [
   defineTool({
     ...base(
       "test_record_assertion",
-      "Evaluate a deterministic check now and record it on a case. The application performs the check; returns passed/expected/actual. check.type and its required fields (no other types exist): text_present {text}, text_absent {text}, url_contains {value}, url_not_contains {value}, title_contains {value}, element_present {elementId}, element_absent {elementId}, element_role_present {role, name}, element_enabled {elementId}, element_text_equals {elementId, text}, element_text_contains {elementId, text}, field_value_equals {elementId, value}, no_console_errors_since_case_start {}, no_failed_requests_since_case_start {}, download_min_size {downloadId, bytes}, number_equals {label, actual, expected, tolerance?}.",
+      "Evaluate a deterministic check now and record it on a case. The application performs the check; returns passed/expected/actual. check.type and its required fields (no other types exist): text_present {text}, text_absent {text}, url_contains {value}, url_not_contains {value}, title_contains {value}, element_present {elementId}, element_absent {elementId}, element_role_present {role, name}, element_enabled {elementId}, element_text_equals {elementId, text}, element_text_contains {elementId, text}, field_value_equals {elementId, value}, no_console_errors_since_case_start {}, no_failed_requests_since_case_start {}, download_min_size {downloadId, bytes}, number_equals {label, actual, expected, tolerance?}, message_appeared_since {text, since?: last_action | case_start}. Text and element checks take waitMs (default 3000, at most 15000) and poll until the check holds. For toasts, saved banners and other short-lived messages use message_appeared_since: the app records them as they appear, so it passes after they have gone or the page has moved on.",
     ),
     input: z.object({ caseId: Id, description: z.string().min(3).max(500), check: AssertionCheck }).strict(),
     output: z.object({ id: z.string(), passed: z.boolean(), expected: z.string(), actual: z.string() }),
@@ -448,7 +519,7 @@ export const testingTools: AnyTool<ToolContext>[] = [
   defineTool({
     ...base(
       "test_record_result",
-      "Record a case result. PASS needs executed steps, evidence and passing deterministic assertions; FAIL needs actual and failureClassification; BLOCKED needs blocker; NOT_TESTED needs reason; SKIPPED needs reason and skipBasis. Unsupported results are rejected with the rule that failed.",
+      "Record a case result. PASS needs executed steps, evidence and passing deterministic assertions; FAIL needs actual and failureClassification, and only for a product that misbehaved; BLOCKED needs blocker (blockedBy names the dependency that blocks it); INCONCLUSIVE needs toolIssue (the product may have worked but the tool could not confirm it); NOT_TESTED needs reason; SKIPPED needs reason and skipBasis. Unsupported results are rejected with the rule that failed.",
     ),
     input: z
       .object({
@@ -459,6 +530,14 @@ export const testingTools: AnyTool<ToolContext>[] = [
         blocker: z.string().max(1000).optional(),
         failureClassification: FailureClassification.optional(),
         skipBasis: z.enum(["policy", "scope"]).optional(),
+        toolIssue: z
+          .string()
+          .max(1000)
+          .optional()
+          .describe("INCONCLUSIVE: what the tool could not confirm (the product is not blamed)."),
+        blockedBy: Id.optional().describe(
+          "BLOCKED: the case id (a dependency of this one) whose result blocks it, e.g. the brief's 'if A3 is blocked, mark B9 BLOCKED'.",
+        ),
       })
       .strict(),
     output: z.object({ id: z.string(), status: CaseStatus }),
@@ -483,6 +562,8 @@ export const testingTools: AnyTool<ToolContext>[] = [
           blocker: args.blocker ? r.text(args.blocker as string) : undefined,
           failureClassification: args.failureClassification as never,
           skipBasis: args.skipBasis as never,
+          toolIssue: args.toolIssue ? r.text(args.toolIssue as string) : undefined,
+          blockedBy: args.blockedBy as string | undefined,
         },
         {
           executedSteps: ctx.stepsForCase(c.id),

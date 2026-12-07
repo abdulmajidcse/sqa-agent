@@ -26,7 +26,11 @@ export function renderJunit(model: ReportModel): string {
     const failures = cases.filter((c) => c.status === "FAIL").length;
     const errors = cases.filter((c) => c.status === "BLOCKED").length;
     const skipped = cases.filter(
-      (c) => c.status === "SKIPPED" || c.status === "NOT_TESTED" || c.status === "UNRESOLVED",
+      (c) =>
+        c.status === "SKIPPED" ||
+        c.status === "NOT_TESTED" ||
+        c.status === "INCONCLUSIVE" ||
+        c.status === "UNRESOLVED",
     ).length;
     const body = cases
       .map((c) => {
@@ -48,6 +52,7 @@ const STATUS_COLOR: Record<string, string> = {
   PASS: "#067647",
   FAIL: "#b42318",
   BLOCKED: "#b54708",
+  INCONCLUSIVE: "#a15c07",
   NOT_TESTED: "#475467",
   SKIPPED: "#6941c6",
   UNRESOLVED: "#b42318",
@@ -69,9 +74,20 @@ export function renderHtml(model: ReportModel): string {
     t.note ? `<dt>Note</dt><dd>${esc(t.note)}</dd>` : ""
   }</dl>
 </article>`;
-  const problems = r.groups
-    .flatMap((g) => g.tests)
-    .filter((t) => t.status === "FAIL" || t.status === "BLOCKED");
+  const list = (id: string, heading: string, tests: ReadableTest[]) =>
+    tests.length
+      ? `<section id="${id}"><h2>${heading}</h2><ul class="problems">${tests
+          .map((t) => `<li>${badge(t.status)} ${esc(t.title)}</li>`)
+          .join("")}</ul></section>`
+      : "";
+  const index = r.index.length
+    ? `<section id="checklist"><h2>Checklist</h2><table class="index"><thead><tr><th>ID</th><th>Check</th><th>Result</th><th>Notes</th></tr></thead><tbody>${r.index
+        .map(
+          (row) =>
+            `<tr><td>${esc(row.id)}</td><td>${esc(row.check)}</td><td>${badge(row.status)}</td><td>${esc(row.notes)}</td></tr>`,
+        )
+        .join("")}</tbody></table></section>`
+    : "";
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
 <title>${esc(r.title)}</title>
@@ -87,6 +103,7 @@ main{max-width:960px;margin:0 auto;padding:32px 20px}h1{font-size:24px;margin:0 
 .case{border:1px solid var(--line);border-radius:8px;padding:14px;margin:10px 0;background:var(--panel)}dl{display:grid;grid-template-columns:130px 1fr;gap:6px 12px;margin:10px 0 0}dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere}
 .alert{padding:10px 14px;border-radius:8px;border:1px solid}.alert.ok{border-color:#067647}.alert.bad{border-color:#b42318}
 ul.problems{padding-left:20px}ul.problems li{margin:4px 0}
+table.index{width:100%;border-collapse:collapse;font-size:13px}table.index th,table.index td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}table.index th{color:var(--muted);font-weight:600}
 @media (max-width:640px){dl{grid-template-columns:1fr}}
 </style></head><body><main>
 <h1>${esc(r.title)}</h1>
@@ -94,14 +111,12 @@ ${r.subtitle ? `<p class="muted">${esc(r.subtitle)}</p>` : ""}
 <section id="summary"><h2>Summary</h2>
 <p class="alert ${r.complete ? "ok" : "bad"}">${esc(r.completeness)}</p>
 <div class="tiles">${r.counts.map((c) => `<div class="tile">${badge(c.status)}<b>${c.count}</b></div>`).join("")}<div class="tile">Total<b>${r.total}</b></div></div>
+${r.savedCopy ? `<p class="muted">${esc(r.savedCopy)}</p>` : ""}
 </section>
-${
-  problems.length
-    ? `<section id="problems"><h2>Problems found</h2><ul class="problems">${problems
-        .map((t) => `<li>${badge(t.status)} ${esc(t.title)}</li>`)
-        .join("")}</ul></section>`
-    : ""
-}
+${index}
+${list("problems", "Problems found", r.problems)}
+${list("tool-issues", "Tool issues", r.toolIssues)}
+${list("blocked", "Blocked", r.blocked)}
 <section id="results"><h2>Test results</h2>
 ${r.groups.length ? "" : `<p class="muted">No tests were recorded.</p>`}
 ${r.groups

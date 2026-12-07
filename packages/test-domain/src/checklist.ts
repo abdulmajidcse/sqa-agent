@@ -96,3 +96,17 @@ export const itemLabel = (i: ChecklistItem) => (i.id ? `${i.id} ${i.title}` : i.
 export function uncoveredItems(items: ChecklistItem[], caseTitles: string[]): ChecklistItem[] {
   return items.filter((i) => !caseTitles.some((t) => coversItem(i, t)));
 }
+
+/**
+ * Where the brief asks for the report to be saved ("save the report to qa/report.md", "write the report at
+ * ~/Desktop/qa.md"): a Markdown path, if one is named. The caller still checks the path is allowed.
+ */
+export function requestedReportPath(texts: string[]): string | undefined {
+  const re =
+    /\b(?:save|write|put|store|export|output)\b[^\n]{0,60}?\breport\b[^\n]{0,40}?\b(?:to|at|in|as|into)\s+[`"']?((?:~|\.{1,2})?[\w./\\~ -]*?[\w-]+\.(?:md|markdown))\b/i;
+  for (const t of texts) {
+    const m = re.exec(t);
+    if (m) return m[1]!.trim();
+  }
+  return undefined;
+}

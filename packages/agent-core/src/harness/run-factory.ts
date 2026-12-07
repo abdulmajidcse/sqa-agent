@@ -1,10 +1,10 @@
-import { writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type { BrowserHost } from "@sqa/browser-runtime";
 import { BrowserSession } from "@sqa/browser-runtime";
 import { EvidenceService, VisualBaselines } from "@sqa/evidence-service";
-import { classifyEnvironment } from "@sqa/policy-engine";
-import { exportRegression, writeReports } from "@sqa/report-engine";
+import { briefUrls, classifyEnvironment, hostAllowed } from "@sqa/policy-engine";
+import { buildReportModel, exportRegression, renderMarkdown, writeReports } from "@sqa/report-engine";
 import {
   ActionMode,
   type Attachment,
@@ -15,12 +15,14 @@ import {
   sha256,
 } from "@sqa/shared";
 import type { CredentialStore, Repositories } from "@sqa/storage";
+import { requestedReportPath } from "@sqa/test-domain";
 import type { DownloadAnalyzer, FixtureResolver, KnowledgeRetriever } from "../context";
 import type { Budgets } from "../guards";
 import { loadRecoveryState } from "../recovery";
 import { AgentRuntime, defaultScope, type HumanInterface, type RunUpdate } from "../runtime";
 import { AgentSetup } from "../team";
 import { createDefaultRegistry } from "../tools";
+import { insideWorkspace } from "../tools/system";
 
 export interface StartRunInput {
   repos: Repositories;
@@ -71,6 +73,8 @@ export interface StartRunInput {
   /** Called once the browser session exists, before the run starts (e.g. to attach the UI). */
   /** The run's browser session, with the run's redactor for anything shown outside the run (e.g. notifications). */
   onSession?: (runId: string, session: BrowserSession, redactor: Redactor) => void | Promise<void>;
+  /** The user allowed another host during the run: the browser host should admit it too. */
+  onHostAllowed?: (host: string) => void;
 }
 
 /** Creates the run record, browser session, evidence store and runtime. Used by the desktop app and the tests. */
@@ -135,7 +139,16 @@ export async function createRun(input: StartRunInput) {
     input.repos.runData,
     redactor,
   );
-  const allowedDomains = env.allowedDomains.length ? env.allowedDomains : [new URL(env.baseUrl).hostname];
+  const allowedDomains = env.allowedDomains.length
+    ? [...env.allowedDomains]
+    : [new URL(env.baseUrl).hostname];
+  // The sites the brief names (message and attached text files) that this run may visit, checked once before planning.
+  const preflightUrls = restore
+    ? []
+    : briefUrls([
+        input.goal,
+        ...(input.attachments ?? []).flatMap((a) => (a.kind === "text" ? [a.text] : [])),
+      ]).filter((u) => !allowedDomains.includes("*") && hostAllowed(new URL(u).hostname, allowedDomains));
   const fixtures = input.fixtures({
     runId: run.id,
     sandboxDir: join(runDir, "sandbox"),
@@ -143,6 +156,41 @@ export async function createRun(input: StartRunInput) {
     destinationHost: () => safeHost(session.active.url),
   });
   const log = input.log.child("run", { runId: run.id });
+
+  /**
+   * The brief asked for the report at a path: the Markdown export is written there when the path is inside the run's
+   * workspace (the same check as the system_* tools), and the outcome is recorded so the report and chat say it.
+   */
+  const saveRequestedCopy = async (runId: string) => {
+    const goal = restore?.detail.goal ?? input.goal;
+    const texts = [
+      goal,
+      ...(input.attachments ?? []).flatMap((a) => (a.kind === "text" ? [a.text] : [])),
+      ...(input.followUp ? [input.followUp.text] : []),
+    ];
+    const wanted = requestedReportPath(texts);
+    if (!wanted) return;
+    let outcome: { path: string; written: boolean; error?: string };
+    try {
+      if (!input.workspace) throw new Error("this chat has no workspace folder");
+      const full = insideWorkspace(input.workspace, wanted);
+      outcome = { path: full, written: false };
+      // Recorded first, so the saved copy itself says where it was saved.
+      await input.repos.events.append(runId, "report_copy", { path: full, written: true });
+      const md = renderMarkdown(
+        buildReportModel(
+          await reportInput(input.repos, runId, { appVersion: input.appVersion, allowedDomains }),
+        ),
+      );
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, md);
+      outcome.written = true;
+    } catch (error) {
+      outcome = { path: wanted, written: false, error: (error as Error).message };
+      await input.repos.events.append(runId, "report_copy", outcome);
+    }
+    input.onUpdate?.(runId, { type: "event", event: "report_copy", payload: outcome });
+  };
 
   const generateReport = async (runId: string) => {
     const report = await reportInput(input.repos, runId, {
@@ -152,6 +200,7 @@ export async function createRun(input: StartRunInput) {
     });
     const { run: d, assertions } = report;
     const written = writeReports(report, join(input.dataDir, "reports", runId));
+    await saveRequestedCopy(runId);
     // Passed cases as a Playwright regression test, next to the reports.
     const regression = exportRegression({
       runId,
@@ -217,6 +266,8 @@ export async function createRun(input: StartRunInput) {
     budgets: input.budgets,
     onUpdate: (u) => input.onUpdate?.(run.id, u),
     generateReport,
+    preflightUrls,
+    ...(input.onHostAllowed ? { onHostAllowed: input.onHostAllowed } : {}),
     restore,
     ...(input.followUp && restore
       ? {
