@@ -48,4 +48,10 @@ linux:
   maintainer: Abdul Majid
   # The package name (@sqa/desktop) isn't a valid file name.
   executableName: sqa-agent
+  # Lets the desktop entry match the running window.
+  syncDesktopName: true
+deb:
+  # Debian names must be lowercase with no '/'; the default (@sqa/desktop) breaks the build.
+  packageName: sqa-agent
+  artifactName: sqa-agent_${version}_${arch}.deb
   category: Development

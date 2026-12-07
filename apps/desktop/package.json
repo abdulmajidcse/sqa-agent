@@ -46,6 +46,7 @@
     "zod": "4.6.7",
     "zustand": "5.1.0"
   },
+  "desktopName": "sqa-agent.desktop",
   "homepage": "https://github.com/abdulmajidcse/sqa-agent",
   "author": "Abdul Majid",
   "description": "AI-driven exploratory and regression testing for web apps"
